@@ -6,6 +6,7 @@ on:
 
 jobs:
   verify:
+    if: github.ref != 'refs/heads/ci/windows-candidate-acceptance-20261209'
     strategy:
       fail-fast: false
       matrix:

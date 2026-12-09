@@ -1,0 +1,76 @@
+name: Windows candidate acceptance
+on:
+  push:
+    branches: [ci/windows-candidate-acceptance-20261209]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: 'Canvas Prompt 验收'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: 'Canvas Prompt 验收'
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Clean install
+        run: |
+          if ((Test-Path node_modules) -or (Test-Path app/node_modules)) { throw 'Not clean' }
+          Write-Host "Native runner: $env:ImageOS / $env:ImageVersion; checkout: $PWD"
+          node -p "process.platform"
+          npm.cmd ci --no-audit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm.cmd --prefix app ci --no-audit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm.cmd --prefix app ls --all | Out-Null
+      - name: First launch and second launch must reuse listener
+        run: |
+          $ErrorActionPreference='Stop'
+          $project = (New-Item -ItemType Directory -Path '测试 Project').FullName
+          $env:CANVAS_PROMPT_DATA_HOME = (New-Item -ItemType Directory -Path '测试 Data').FullName
+          $env:CANVAS_PROMPT_RUNTIME_DIR = (New-Item -ItemType Directory -Path '测试 Runtime').FullName
+          $env:CANVAS_PROMPT_ASR='disabled'
+          $env:CANVAS_PROMPT_PORT='43223'
+          $env:PATH = "C:\Program Files\Git\bin;$env:PATH"
+          Get-Command bash.exe | Select-Object Source
+          $ports = 43223..43242
+          function listeners { @(Get-NetTCPConnection -State Listen | Where-Object LocalPort -in $ports) }
+          if (@(listeners).Count) { throw 'Port range not empty before first launch' }
+          function launch($n) {
+            Start-Process node.exe -ArgumentList @('bin/canvas-prompt.mjs','open','--host','local','--project',('"' + $project + '"')) -PassThru -NoNewWindow -RedirectStandardOutput "$env:RUNNER_TEMP/$n.out" -RedirectStandardError "$env:RUNNER_TEMP/$n.err"
+          }
+          function logs($n) { Get-Content "$env:RUNNER_TEMP/$n.out","$env:RUNNER_TEMP/$n.err" -ErrorAction SilentlyContinue | Select-Object -Last 60 | Out-Host }
+          function identity { Invoke-RestMethod 'http://127.0.0.1:43223/api/runtime-identity' -TimeoutSec 3 }
+          $first=launch 'first'
+          $id1=$null
+          for ($i=0;$i -lt 120;$i++) {
+            try { $id1=identity; break } catch {}
+            if ($first.HasExited -and $first.ExitCode -ne 0) { break }
+            Start-Sleep 1
+          }
+          logs 'first'
+          if ($id1.storage_kind -ne 'single_board' -or !$id1.storage_scope_key) { throw "First launch not ready; exited=$($first.HasExited) code=$($first.ExitCode)" }
+          $before=@(listeners)
+          if ($before.Count -ne 1 -or $before[0].LocalPort -ne 43223) { throw 'Unexpected initial listener' }
+          $p1=Get-Process -Id $before[0].OwningProcess
+          Write-Host "First launch: PID=$($p1.Id) start=$($p1.StartTime.ToUniversalTime().ToString('o')) scope=$($id1.storage_scope_key)"
+          $second=launch 'second'
+          $ended=$second.WaitForExit(90000)
+          logs 'second'
+          $after=@(listeners)
+          $after | Select-Object LocalPort,OwningProcess | Out-Host
+          if (!$ended -or $second.ExitCode -ne 0 -or $after.Count -ne 1 -or $after[0].LocalPort -ne 43223) { throw 'Second CLI did not exit successfully with exactly one listener' }
+          $p2=Get-Process -Id $after[0].OwningProcess
+          $id2=identity
+          if ($p1.Id -ne $p2.Id -or $p1.StartTime -ne $p2.StartTime -or $id1.storage_scope_key -ne $id2.storage_scope_key -or !(Select-String "$env:RUNNER_TEMP/second.err" -Pattern 'already running' -Quiet)) { throw 'Reuse not proven' }
+          Write-Host "Confirmed same PID=$($p2.Id), creation time, port, storage scope and explicit reuse."
