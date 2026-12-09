@@ -5,11 +5,13 @@ import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { execFile } from 'node:child_process'
+import { createServer } from 'node:http'
 import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 
 const run = promisify(execFile)
-const root = resolve(new URL('..', import.meta.url).pathname)
+const root = fileURLToPath(new URL('..', import.meta.url))
 const script = resolve(root, 'scripts', 'start-canvas.sh')
 
 async function fakeCommand(directory, name, contents) {
@@ -17,6 +19,28 @@ async function fakeCommand(directory, name, contents) {
   await writeFile(path, `#!/usr/bin/env bash\n${contents}\n`)
   await chmod(path, 0o755)
 }
+
+test('without a PID lookup, reuse only the matching live board and skip occupied foreign ports', async (t) => {
+  const directory = await mkdtemp(resolve(tmpdir(), '白板 reuse '))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  await fakeCommand(directory, 'lsof', 'exit 127')
+  const identity = {
+    service_version: '0.1.36', storage_kind: 'single_board',
+    storage_scope_key: createHash('sha256').update(resolve(directory, '.canvas-prompt/board')).digest('hex'),
+  }
+  const server = createServer((req, res) => res.end(req.url === '/' ? '<title>Canvas Prompt</title>' : JSON.stringify(identity)))
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  t.after(() => new Promise((done) => server.close(done)))
+  const port = server.address().port
+  const probe = () => run('bash', ['-c', 'source "$0"; is_reusable_canvas "$PORT"', script], { env })
+  const env = { ...process.env, PATH: directory + ':' + process.env.PATH, CANVAS_PROMPT_TEST_ONLY: '1',
+    CANVAS_PROMPT_PROJECT_DIR: directory, CANVAS_PROMPT_DATA_HOME: directory, CANVAS_PROMPT_PORT: String(port) }
+  await probe()
+  identity.storage_scope_key = 'another-board'
+  await assert.rejects(probe(), { code: 1 })
+  const { stdout } = await run('bash', ['-c', 'source "$0"; select_port', script], { env })
+  assert.ok(Number(stdout) > port && Number(stdout) < port + 20, stdout)
+})
 
 async function selectPort({ requestedProject, runningProject, requestedThreadScope = '', runningThreadScope = '', runningStorageKind = 'single_board', runningDeliveryMode = 'local', requestedDeliveryMode = 'local', runningCommand = `${root}/app node vite`, runningIdentity = null, dataHome = '', psUnavailable = false }) {
   const temp = await mkdtemp(resolve(tmpdir(), 'canvas-port-isolation-'))

@@ -61,8 +61,22 @@ else
   PROMPT_PACKAGE_PATH="${CANVAS_DATA_HOME}/.canvas-prompt/conversations/${THREAD_SCOPE_KEY}/latest-prompt-package.json"
 fi
 
-port_pids() {
-  lsof -nP -tiTCP:"$1" -sTCP:LISTEN 2>/dev/null || true
+port_is_available() {
+  # PID visibility is optional (notably in Git Bash). An empty PID lookup
+  # does not establish availability. Test the exact Vite bind address.
+  if command -v lsof >/dev/null && [[ -n "$(lsof -nP -tiTCP:"$1" -sTCP:LISTEN 2>/dev/null)" ]]; then
+    return 1
+  fi
+  python3 -c '
+import socket, sys
+with socket.socket() as probe:
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    try:
+        probe.bind(("127.0.0.1", int(sys.argv[1])))
+    except OSError:
+        sys.exit(1)
+' "$1"
 }
 
 runtime_identity() {
@@ -138,10 +152,7 @@ if value.get("session_scope_key") not in {None, ""}:
 
 is_healthy_canvas() {
   local candidate="$1"
-  local pid page identity
-
-  pid="$(port_pids "$candidate" | head -n 1)"
-  [ -n "$pid" ] || return 1
+  local page identity
 
   page="$(curl --silent --show-error --max-time 1 "http://127.0.0.1:${candidate}/" 2>/dev/null || true)"
   [[ "$page" == *"<title>Canvas Prompt</title>"* ]] || return 1
@@ -200,7 +211,7 @@ select_port() {
   candidate="$PORT"
   attempts=0
   while [ "$attempts" -lt 20 ]; do
-    if [ -z "$(port_pids "$candidate")" ]; then
+    if port_is_available "$candidate"; then
       printf '%s' "$candidate"
       return 0
     fi
@@ -312,7 +323,7 @@ if wait_until_ready; then report_ready; fi
 # remains free. Never stop an unrelated listener to make the fallback work.
 if [[ "$LAUNCHCTL_OK" == "true" ]]; then
   launchctl bootout "gui/$(id -u)/${SERVICE_LABEL}" >/dev/null 2>&1 || true
-  if [ -z "$(port_pids "$PORT")" ]; then
+  if port_is_available "$PORT"; then
     echo "Background service did not start; retrying directly from this session." >&2
     start_direct
     if wait_until_ready; then report_ready; fi
