@@ -86,10 +86,12 @@ runtime_identity() {
   printf '%s' "$identity"
 }
 
-is_canvas_runtime_identity() {
+is_compatible_single_board_identity() {
   local identity="$1"
   printf '%s' "$identity" | python3 -c '
+import hashlib
 import json
+import os
 import re
 import sys
 
@@ -108,28 +110,13 @@ if not isinstance(service_version, str) or not re.fullmatch(
 ):
     raise SystemExit(1)
 
-if value.get("storage_kind") not in {"single_board", "project", "conversation"}:
+if value.get("storage_kind") != "single_board":
     raise SystemExit(1)
 
 delivery_mode = value.get("delivery_mode")
 if delivery_mode not in {None, "", "codex", "workbuddy", "local"}:
     raise SystemExit(1)
-' 2>/dev/null
-}
-
-is_compatible_single_board_identity() {
-  local identity="$1"
-  is_canvas_runtime_identity "$identity" || return 1
-  printf '%s' "$identity" | python3 -c '
-import hashlib
-import json
-import os
-import sys
-
-value = json.load(sys.stdin)
-if value.get("storage_kind") != "single_board":
-    raise SystemExit(1)
-if not value["service_version"].startswith("0.1."):
+if not service_version.startswith("0.1."):
     raise SystemExit(1)
 expected_scope = hashlib.sha256(os.path.abspath(os.path.join(sys.argv[1], ".canvas-prompt", "board")).encode()).hexdigest()
 actual_scope = value.get("storage_scope_key")
@@ -147,17 +134,7 @@ if value.get("thread_scope_key") not in {None, ""}:
     raise SystemExit(1)
 if value.get("session_scope_key") not in {None, ""}:
     raise SystemExit(1)
-' "$CANVAS_DATA_HOME" "${CANVAS_PROMPT_DATA_HOME:-}"
-}
-
-is_healthy_canvas() {
-  local candidate="$1"
-  local page identity
-
-  page="$(curl --silent --show-error --max-time 1 "http://127.0.0.1:${candidate}/" 2>/dev/null || true)"
-  [[ "$page" == *"<title>Canvas Prompt</title>"* ]] || return 1
-  identity="$(runtime_identity "$candidate")" || return 1
-  is_canvas_runtime_identity "$identity"
+' "$CANVAS_DATA_HOME" "${CANVAS_PROMPT_DATA_HOME:-}" 2>/dev/null
 }
 
 # The user has one private active board (single_board). Any healthy Canvas
@@ -165,8 +142,9 @@ is_healthy_canvas() {
 # (Codex / WorkBuddy / local) started it. The delivery_mode field is retained
 # as internal diagnostic information but is NOT a routing key or reuse gate.
 is_reusable_canvas() {
-  local candidate="$1" identity
-  is_healthy_canvas "$candidate" || return 1
+  local candidate="$1" page identity
+  page="$(curl --silent --show-error --max-time 1 "http://127.0.0.1:${candidate}/" 2>/dev/null)" || return 1
+  [[ "$page" == *"<title>Canvas Prompt</title>"* ]] || return 1
   identity="$(runtime_identity "$candidate")" || return 1
   is_compatible_single_board_identity "$identity"
 }
