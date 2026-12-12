@@ -755,19 +755,14 @@ function extractDeletions(events: CognitiveEvent[]): Deletion[] {
 // 6. Timeline 生成
 // ============================================================
 
-/** 从事件流推断开始与结束时间 */
-function inferDuration(events: CognitiveEvent[]): {
-  startTime: number
-  endTime: number
-  durationMs: number
-} {
-  if (events.length === 0) {
-    return { startTime: 0, endTime: 0, durationMs: 0 }
-  }
-  const timestamps = events.map((e) => e.timestamp)
-  const startTime = Math.min(...timestamps)
-  const endTime = Math.max(...timestamps)
-  return { startTime, endTime, durationMs: Math.max(0, endTime - startTime) }
+// Timestamps are measured from session start, not from the first stroke.
+// Iterate rather than spreading an unbounded event list into Math.max.
+function evidenceEndMs(events: CognitiveEvent[], transcript: Transcript | null, pointer?: PointerTrackData): number {
+  let end = 0
+  for (const event of events) end = Math.max(end, event.timestamp)
+  for (const segment of transcript?.segments ?? []) end = Math.max(end, segment.end_ms)
+  for (const gesture of pointer?.gestures ?? []) end = Math.max(end, gesture.end_ms)
+  return end
 }
 
 /** 事件类型映射到 TimelineEvent.event_type */
@@ -863,12 +858,6 @@ function extractTransformations(events: CognitiveEvent[]): Transformation[] {
   })
 }
 
-function distanceToInterval(timestamp: number, start: number, end: number): number {
-  if (timestamp < start) return start - timestamp
-  if (timestamp > end) return timestamp - end
-  return 0
-}
-
 function buildTransformBindings(
   transformations: Transformation[],
   objects: CanvasObject[],
@@ -887,14 +876,21 @@ function buildTransformBindings(
     groups.set(batchId, group)
   }
   return [...groups.entries()].map(([batchId, group]) => {
-    const sourceIds = new Set(group.flatMap((item) => item.batch_object_ids ?? [item.object_id]))
+    // Each batch member already describes the same list. Avoid materializing
+    // n copies of n IDs while linking one group of simultaneous moves.
+    const sourceIds = new Set(group[0].batch_object_ids)
+    let start = Infinity
+    let end = -Infinity
+    for (const item of group) {
+      sourceIds.add(item.object_id)
+      start = Math.min(start, item.time_range_ms?.[0] ?? item.timestamp_ms)
+      end = Math.max(end, item.time_range_ms?.[1] ?? item.timestamp_ms)
+    }
     const objectLinks = [...sourceIds]
       .map((sourceStrokeId) => ({ source_stroke_id: sourceStrokeId, object_id: objectByStroke.get(sourceStrokeId)?.object_id }))
       .filter((link): link is { source_stroke_id: string; object_id: string } => typeof link.object_id === 'string')
-    const start = Math.min(...group.map((item) => item.time_range_ms?.[0] ?? item.timestamp_ms))
-    const end = Math.max(...group.map((item) => item.time_range_ms?.[1] ?? item.timestamp_ms))
     const speechCandidates = (transcript?.segments ?? [])
-      .map((segment) => ({ segment, distance: distanceToInterval((segment.start_ms + segment.end_ms) / 2, start, end) }))
+      .map((segment) => ({ segment, distance: Math.max(0, start - segment.end_ms, segment.start_ms - end) }))
       .filter(({ distance }) => distance <= 6_000)
       .sort((a, b) => a.distance - b.distance)
       .slice(0, 2)
@@ -1115,10 +1111,6 @@ function extractObjects(events: CognitiveEvent[]): CanvasObject[] {
     }
   }
 
-  // 空间命中：对每个 pointer_anchor，找包含它坐标的最大非锚点对象
-  // 纯几何计算（点是否落在 bbox 内），无语义判断
-  resolvePointerAnchors(objects)
-
   return objects
 }
 
@@ -1144,7 +1136,7 @@ type ReviewUtterance = {
   caption_ids: string[]
 }
 
-type ReviewMarkDraft = { timestamp_ms: number; item: ReviewItem }
+type ReviewMarkDraft = { timestamp_ms: number; item: ReviewItem | null }
 
 const REVIEW_UTTERANCE_GAP_MS = 1_200
 const REVIEW_MARK_BEFORE_SPEECH_MS = 4_000
@@ -1187,7 +1179,6 @@ function reviewSpeechScore(timestamp: number, utterance: ReviewUtterance): numbe
 /** Assign each continuous utterance to at most one mark, preserving ambiguity. */
 function attachReviewSpeech(drafts: ReviewMarkDraft[], transcript: Transcript | null): ReviewItem[] {
   const utterances = reviewUtterances(transcript)
-  const ambiguousUtterances = new Set<string>()
   const pairs: Array<{ markIndex: number; utterance: ReviewUtterance; score: number }> = []
 
   for (const utterance of utterances) {
@@ -1196,25 +1187,22 @@ function attachReviewSpeech(drafts: ReviewMarkDraft[], transcript: Transcript | 
       return score === null ? [] : [{ markIndex, utterance, score }]
     }).sort((left, right) => left.score - right.score)
     if (candidates.length > 1 && candidates[1].score - candidates[0].score < REVIEW_AMBIGUITY_MARGIN_MS) {
-      ambiguousUtterances.add(utterance.utterance_id)
       continue
     }
-    pairs.push(...candidates)
+    // A tied image still owns its time slot. Never move this utterance
+    // to a more distant mark just because its own target is ambiguous.
+    if (candidates.length && drafts[candidates[0].markIndex].item) pairs.push(candidates[0])
   }
 
   pairs.sort((left, right) => left.score - right.score)
-  const usedMarks = new Set<number>()
-  const usedUtterances = new Set<string>()
   const assignments = new Map<number, ReviewUtterance>()
   for (const pair of pairs) {
-    if (ambiguousUtterances.has(pair.utterance.utterance_id)) continue
-    if (usedMarks.has(pair.markIndex) || usedUtterances.has(pair.utterance.utterance_id)) continue
-    usedMarks.add(pair.markIndex)
-    usedUtterances.add(pair.utterance.utterance_id)
+    if (assignments.has(pair.markIndex)) continue
     assignments.set(pair.markIndex, pair.utterance)
   }
 
-  return drafts.map((draft, markIndex) => {
+  return drafts.flatMap<ReviewItem>((draft, markIndex) => {
+    if (!draft.item) return []
     const speech = assignments.get(markIndex)
     if (!speech) return draft.item
     return {
@@ -1231,7 +1219,7 @@ function attachReviewSpeech(drafts: ReviewMarkDraft[], transcript: Transcript | 
  * candidates. It reports image-relative regions and one-to-one speech
  * candidates; it never guesses an edit operation or claims intent as fact.
  */
-function buildReviewItems(events: CognitiveEvent[], baseArtifacts: CanvasObject[], transcript: Transcript | null): ReviewItem[] {
+function buildReviewItems(events: CognitiveEvent[], baseArtifacts: CanvasObject[], transcript: Transcript | null, lastChange: Map<string, number>): ReviewItem[] {
   const images = baseArtifacts.filter((object) => object.type === 'image' && object.bounds.width > 0 && object.bounds.height > 0)
   if (images.length === 0) return []
 
@@ -1247,9 +1235,22 @@ function buildReviewItems(events: CognitiveEvent[], baseArtifacts: CanvasObject[
       height: numericData(event.data.bbox_height),
     }
     if (markBounds.width < 8 || markBounds.height < 8) continue
+    let best: { image: CanvasObject; overlap: ReviewBounds } | null = null
+    let bestArea = 0
     for (const image of images) {
+      if (!geometryKnownAt(image, event.timestamp, lastChange)) continue
       const overlap = intersection(markBounds, image.bounds)
       if (!overlap) continue
+      const area = overlap.width * overlap.height
+      if (area > bestArea) {
+        best = { image, overlap }
+        bestArea = area
+      } else if (area === bestArea) {
+        best = null
+      }
+    }
+    if (best) {
+      const { image, overlap } = best
       drafts.push({
         timestamp_ms: event.timestamp,
         item: {
@@ -1269,8 +1270,8 @@ function buildReviewItems(events: CognitiveEvent[], baseArtifacts: CanvasObject[
           resolution_status: 'unresolved',
         },
       })
-      // Do not duplicate one mark across multiple overlapping source images.
-      break
+    } else if (bestArea > 0) {
+      drafts.push({ timestamp_ms: event.timestamp, item: null })
     }
   }
   return attachReviewSpeech(drafts, transcript)
@@ -1282,20 +1283,30 @@ function pointInBounds(px: number, py: number, bounds: BoundingBox): boolean {
     && py >= bounds.y && py <= bounds.y + bounds.height
 }
 
+function geometryKnownAt(object: CanvasObject, atMs: number, lastChange: Map<string, number>): boolean {
+  // Only the final geometry is available. Do not project it into the past.
+  return object.timestamp_ms <= atMs && (lastChange.get(object.object_id) ?? 0) <= atMs
+}
+
 /** 碰撞检测：一个点落在哪个对象内，返回面积最小（最精确）的命中对象 */
 function hitTestObjects(
   px: number,
   py: number,
-  targets: CanvasObject[]
+  targets: CanvasObject[],
+  atMs: number,
+  lastChange: Map<string, number>,
 ): CanvasObject | null {
   let bestHit: CanvasObject | null = null
   let bestArea = Infinity
   for (const t of targets) {
+    if (!geometryKnownAt(t, atMs, lastChange)) continue
     if (pointInBounds(px, py, t.bounds)) {
       const area = t.bounds.width * t.bounds.height
       if (area < bestArea) {
         bestArea = area
         bestHit = t
+      } else if (area === bestArea) {
+        bestHit = null
       }
     }
   }
@@ -1303,14 +1314,14 @@ function hitTestObjects(
 }
 
 /** 碰撞检测：pointer_anchor 的中心点落在哪个对象 bbox 内，记到 hit_object_id */
-function resolvePointerAnchors(objects: CanvasObject[]): void {
+function resolvePointerAnchors(objects: CanvasObject[], lastChange: Map<string, number>): void {
   const anchors = objects.filter((o) => o.type === 'pointer_anchor')
   const targets = objects.filter((o) => o.type !== 'pointer_anchor')
 
   for (const anchor of anchors) {
     const cx = anchor.bounds.x + anchor.bounds.width / 2
     const cy = anchor.bounds.y + anchor.bounds.height / 2
-    const hit = hitTestObjects(cx, cy, targets)
+    const hit = hitTestObjects(cx, cy, targets, anchor.timestamp_ms, lastChange)
     if (hit) {
       anchor.properties.hit_object_id = hit.object_id
       anchor.properties.hit_object_type = hit.type
@@ -1319,15 +1330,21 @@ function resolvePointerAnchors(objects: CanvasObject[]): void {
   }
 }
 
-/** 给 Pointer Track 的 gestures 做空间命中（复用 hitTestObjects） */
-function resolveGestureHits(gestures: GestureEvent[], objects: CanvasObject[]): void {
-  const targets = objects.filter((o) => o.type !== 'pointer_anchor')
-  for (const g of gestures) {
-    const hit = hitTestObjects(g.position.x, g.position.y, targets)
-    if (hit) {
-      g.hit_object_id = hit.object_id
-    }
+function latestTransformTimes(transformations: Transformation[]): Map<string, number> {
+  const lastChange = new Map<string, number>()
+  for (const move of transformations) {
+    const id = `obj_${move.object_id}`
+    lastChange.set(id, Math.max(lastChange.get(id) ?? 0, move.timestamp_ms))
   }
+  return lastChange
+}
+
+function resolveGestureHits(gestures: GestureEvent[], objects: CanvasObject[], lastChange: Map<string, number>): GestureEvent[] {
+  const targets = objects.filter((o) => o.type !== 'pointer_anchor')
+  return gestures.map(({ hit_object_id: _oldHit, ...gesture }) => {
+    const hit = hitTestObjects(gesture.position.x, gesture.position.y, targets, gesture.start_ms, lastChange)
+    return hit ? { ...gesture, hit_object_id: hit.object_id } : gesture
+  })
 }
 
 // ============================================================
@@ -1409,9 +1426,8 @@ export function compilePromptPackage(
   const liveEvents = finalLiveProjectionEvents(lifecycle)
   const activeBaseArtifacts = (options.baseArtifacts ?? []).filter((item) => lifecycle.get(item.object_id.replace(/^obj_/, ''))?.alive !== false)
   const activeBaselineAnchors = (options.baselineAnchors ?? []).filter((item) => lifecycle.get(item.object_id.replace(/^obj_/, ''))?.alive !== false)
-  const activeSourceImages = (options.sourceImages ?? []).filter((item) =>
-    [...activeBaseArtifacts, ...activeBaselineAnchors].some((artifact) => artifact.object_id === item.artifact_object_id),
-  )
+  const activeArtifactIds = new Set([...activeBaseArtifacts, ...activeBaselineAnchors].map((item) => item.object_id))
+  const activeSourceImages = (options.sourceImages ?? []).filter((item) => activeArtifactIds.has(item.artifact_object_id))
   const strokes = extractStrokes(liveEvents)
   const regions = extractRegions(liveEvents)
   const arrows = extractArrows(liveEvents)
@@ -1427,11 +1443,13 @@ export function compilePromptPackage(
     ...extractObjects(liveEvents).map((item) => [item.object_id, item] as const),
     ...activeBaseArtifacts.map((item) => [item.object_id, item] as const),
   ]).values()]
+  const transformations = extractTransformations(events)
+  const lastChange = latestTransformTimes(transformations)
+  resolvePointerAnchors(objects, lastChange)
   const transcript = buildTranscript(transcription, events, language, transcriptionSegments)
   // Image-relative marks are evidence available in every round.  The canvas
   // must not decide whether a person's mixed work is “reasoning” or “review”.
-  const reviewItems = buildReviewItems(liveEvents, activeBaseArtifacts, transcript)
-  const transformations = extractTransformations(events)
+  const reviewItems = buildReviewItems(liveEvents, activeBaseArtifacts, transcript, lastChange)
   const transformBindings = buildTransformBindings(transformations, objects, transcript)
   const intentSummary = extractIntentSummary(events, transcription)
   const canvasSnapshot: CanvasSnapshot = {
@@ -1443,9 +1461,8 @@ export function compilePromptPackage(
   // --- 1b. Pointer Track：对 gestures 做空间命中（复用 objects 的碰撞检测）---
   let pointerTrackData: PointerTrackData | undefined
   if (pointerTrack && pointerTrack.gestures.length > 0) {
-    resolveGestureHits(pointerTrack.gestures, objects)
     pointerTrackData = {
-      gestures: pointerTrack.gestures,
+      gestures: resolveGestureHits(pointerTrack.gestures, objects, lastChange),
       // Individual cursor samples are low-value render telemetry. Gesture
       // summaries remain; raw samples can be explicitly requested for a
       // local diagnostic export.
@@ -1455,7 +1472,7 @@ export function compilePromptPackage(
   }
 
   // --- 2. 推断时间范围 ---
-  const { durationMs } = inferDuration(events)
+  const durationMs = evidenceEndMs(events, transcript, pointerTrackData)
 
   // --- 3. 构建 meta ---
   const meta: MetaObject = {

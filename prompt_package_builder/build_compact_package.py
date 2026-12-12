@@ -245,6 +245,10 @@ def build_structural_observations(process_ir: dict, max_per_type: int = 6) -> di
                 {
                     **_object_locator(objects_by_id, candidate.get("object_id", "")),
                     "support": candidate.get("support", []),
+                    **({"pointer_evidence": [
+                        {key: dwell.get(key) for key in ("gesture_id", "start_ms", "end_ms", "dwell_ms")}
+                        for dwell in candidate["pointer_evidence"][:3]
+                    ]} if candidate.get("pointer_evidence") else {}),
                 }
                 for candidate in item.get("candidate_objects", [])[:5]
             ],

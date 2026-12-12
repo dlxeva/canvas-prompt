@@ -55,13 +55,17 @@ export function absoluteSegments(
 export function mergeWindowSegments(segments: TranscriptSegment[]): TranscriptSegment[] {
   const ordered = [...segments].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs)
   const result: TranscriptSegment[] = []
+  // Sorted starts let us check one retained interval per phrase. A discarded
+  // window must not extend that interval and erase the next real repetition.
+  const ends = new Map<string, number>()
   for (const segment of ordered) {
-    const duplicate = result.some((existing) =>
-      normalise(existing.text) === normalise(segment.text)
-      && existing.startMs <= segment.endMs
-      && segment.startMs <= existing.endMs,
-    )
-    if (!duplicate) result.push(segment)
+    const key = normalise(segment.text)
+    if (key && segment.endMs > segment.startMs) {
+      const lastEnd = ends.get(key)
+      if (lastEnd !== undefined && segment.startMs < lastEnd) continue
+      ends.set(key, segment.endMs)
+    }
+    result.push(segment)
   }
   return result
 }

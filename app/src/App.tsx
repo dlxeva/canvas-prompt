@@ -1,7 +1,7 @@
 import { Excalidraw, convertToExcalidrawElements, exportToBlob } from '@excalidraw/excalidraw'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { countCanvasElements, diffScene, emptyElementCounts } from './excalidraw-adapter'
-import type { CanvasElement, ElementCounts, TraceEvent } from './excalidraw-adapter'
+import { diffScene } from './excalidraw-adapter'
+import type { CanvasElement, TraceEvent } from './excalidraw-adapter'
 import type { ExcalidrawImperativeAPI, NormalizedZoomValue } from '@excalidraw/excalidraw/types'
 import { VoiceRecorder } from './voice-recorder'
 import type { RecordingResult } from './voice-recorder'
@@ -185,12 +185,15 @@ async function collectEditableSourceImages(
 }
 
 function sceneBounds(elements: readonly CanvasElement[]) {
-  const visible = elements.filter((element) => !element.isDeleted)
-  if (visible.length === 0) return { x: 0, y: 0, width: 1, height: 1 }
-  const left = Math.min(...visible.map((element) => element.x))
-  const top = Math.min(...visible.map((element) => element.y))
-  const right = Math.max(...visible.map((element) => element.x + element.width))
-  const bottom = Math.max(...visible.map((element) => element.y + element.height))
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+  for (const element of elements) {
+    if (element.isDeleted) continue
+    left = Math.min(left, element.x)
+    top = Math.min(top, element.y)
+    right = Math.max(right, element.x + element.width)
+    bottom = Math.max(bottom, element.y + element.height)
+  }
+  if (left === Infinity) return { x: 0, y: 0, width: 1, height: 1 }
   return { x: left, y: top, width: Math.max(1, right - left), height: Math.max(1, bottom - top) }
 }
 
@@ -227,9 +230,7 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
   const { stage: sessionStage, startedAt } = useSyncExternalStore(lifecycle.subscribe, lifecycle.getSnapshot)
   const recording = sessionStage === 'recording'
   const pendingExport = useRef<RoundExportInput | null>(null)
-  const [events, setEvents] = useState<TraceEvent[]>([])
   const [nowMs, setNowMs] = useState(Date.now())
-  const [elementCounts, setElementCounts] = useState<ElementCounts>(emptyElementCounts)
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null)
   const [activeTool, setActiveTool] = useState<CanvasTool>('freedraw')
   const [toolsCollapsed, setToolsCollapsed] = useState(false)
@@ -263,7 +264,6 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
     bounds: { x: number; y: number; width: number; height: number }
   }>())
   const trace = useRef<TraceEvent[]>([])
-  const latestCounts = useRef(elementCounts)
   const apiRef = useRef<ExcalidrawImperativeAPI | null>(null)
   const transcriberRef = useRef<VoiceTranscriber | null>(null)
   const windowedAsrRef = useRef<WindowedAsrSession | null>(null)
@@ -435,7 +435,6 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
         scroll_x: initialView.scrollX,
         scroll_y: initialView.scrollY,
       } : null
-      setEvents([])
       pointerSamples.current = []
       lastPointer.current = null
       lastPointerSampleAt.current = 0
@@ -496,7 +495,6 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
     if (stateFrameMaxTimer.current !== null) window.clearTimeout(stateFrameMaxTimer.current)
     stateFrameTimer.current = null
     stateFrameMaxTimer.current = null
-    setEvents([...trace.current])
     setWorkflowMessage('正在结束录音…')
     try {
       // Freeze the clicked end state before awaiting audio/ASR or image work.
@@ -556,6 +554,12 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
         elements,
         finalFiles as Record<string, { dataURL?: string; mimeType?: string }>,
       )
+      // Re-created images must not inherit their previous lifetime. Index
+      // once instead of scanning the entire session for each imported image.
+      const imageCreatedAt = new Map<string, number>()
+      for (const event of trace.current) {
+        if (event.kind === 'create' && event.element.type === 'image') imageCreatedAt.set(event.element.id, event.at_ms)
+      }
       const baseArtifacts: CanvasObject[] = elements
         .filter((element) => artifactImageIds.current.has(element.id) && element.type === 'image' && !element.isDeleted)
         .map((element) => ({
@@ -564,14 +568,13 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
           // A material may arrive after recording starts. Its create event is
           // the evidence timestamp; start-of-round materials intentionally
           // remain at 0 because their creation predates this round.
-          timestamp_ms: trace.current.find((event) => event.kind === 'create' && event.element.id === element.id)?.at_ms ?? 0,
+          timestamp_ms: imageCreatedAt.get(element.id) ?? 0,
           bounds: { x: element.x, y: element.y, width: element.width, height: element.height },
           properties: { base_artifact: true, asset_id: 'fileId' in element ? element.fileId ?? null : null },
         }))
       // Keep the two projections deliberately separate. The compiler's event
       // graph is scoped to this round, while the image a person (and an AI)
       // receives must show the whole canvas they were actually annotating.
-      const currentRoundIds = projectLiveRoundElementIds(elements, trace.current, artifactImageIds.current)
       const finalSnapshotElements = projectFinalSnapshotElements(elements)
       const baselineObjectCount = baselineContext.current?.object_count ?? 0
       const includedBaselineCount = countIncludedBaselineObjects(
@@ -591,7 +594,6 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
                   : 'partially_included',
           }
         : undefined
-      const roundElements = elements.filter((element) => currentRoundIds.has(element.id))
       const screenshotBlob = await exportToBlob({ elements: finalSnapshotElements, appState: finalAppState, files: finalFiles, mimeType: 'image/png', exportPadding: 24 })
       const [screenshot, snapshotSize] = await Promise.all([blobToDataUrl(screenshotBlob), imageDimensions(screenshotBlob)])
       const exportedSceneBounds = sceneBounds(finalSnapshotElements)
@@ -622,12 +624,7 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
       }, segments && segments.length > 0 ? segments : undefined, pointerTrack)
       // MediaRecorder may flush its final chunk after the click that ends a
       // round. The package duration must still cover timestamped evidence.
-      const evidenceEndMs = Math.max(
-        audio?.duration ?? 0,
-        ...cognitiveEvents.map((event) => event.timestamp),
-        ...(segments ?? []).map((segment) => segment.end_ms),
-      )
-      pkg.meta.duration_ms = Math.max(pkg.meta.duration_ms, evidenceEndMs)
+      pkg.meta.duration_ms = Math.max(pkg.meta.duration_ms, audio?.duration ?? 0)
       const validation = validatePromptPackage(pkg)
       if (!validation.valid) throw new Error(validation.errors.join('；'))
       setCompiledPackage(pkg)
@@ -1005,18 +1002,6 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
   }, [captureStateFrame])
 
   const handleChange = useCallback((elements: readonly CanvasElement[], appState?: { zoom: { value: number }; scrollX: number; scrollY: number; currentItemStrokeColor?: string; currentItemStrokeWidth?: number }) => {
-    const nextCounts = countCanvasElements(elements)
-    if (
-      nextCounts.total !== latestCounts.current.total ||
-      nextCounts.freedraw !== latestCounts.current.freedraw ||
-      nextCounts.lines !== latestCounts.current.lines ||
-      nextCounts.arrows !== latestCounts.current.arrows ||
-      nextCounts.shapes !== latestCounts.current.shapes ||
-      nextCounts.images !== latestCounts.current.images
-    ) {
-      latestCounts.current = nextCounts
-      setElementCounts(nextCounts)
-    }
     if (appState) {
       setZoomPercent(Math.round(appState.zoom.value * 100))
       if (appState.currentItemStrokeColor) setStrokeColor(appState.currentItemStrokeColor)
@@ -1040,13 +1025,11 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
     const result = diffScene(versions.current, elements, Date.now() - startedAt)
     versions.current = result.next
     if (result.events.length > 0) {
-      trace.current.push(...result.events)
-      setEvents([...trace.current])
+      for (const event of result.events) trace.current.push(event)
       scheduleStateFrame(activeSessionId.current)
     }
   }, [recording, scheduleStateFrame, startedAt])
 
-  const latestEvent = events.at(-1)
   const hasReceipt = exportStatus !== 'error' && isReceiptComplete(exportStatus)
   const exportLabel = text.export
   const receiptText = text.archived
@@ -1141,7 +1124,7 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
         <section className={recording || sessionStage === 'compiling' || sessionStage === 'error' || exportStatus === 'error' ? 'guide' : 'guide guide-empty'} aria-label="当前推演状态">
           {(recording || sessionStage === 'compiling' || sessionStage === 'error' || exportStatus === 'error') && <>
             <span>{displayWorkflow}</span>
-            <strong>{sessionStage === 'compiling' ? (asrProgress.completed > 0 ? `后台已完成 ${asrProgress.completed} 段语音整理；结束时只收尾未完成片段。` : '正在完成第一段语音整理。') : sessionStage === 'error' ? '本轮尚未发送；可重新开始。' : exportStatus === 'error' ? '原始录音已保留在本地档案；修复后可直接重新发送。' : asrProgress.completed > 0 ? `后台已整理 ${asrProgress.completed} 段语音，不会打断当前推演。` : '画、圈、移动与语音会记录在这一轮。'}</strong>
+            <strong>{sessionStage === 'compiling' ? (asrProgress.completed > 0 ? `后台已完成 ${asrProgress.completed} 段语音整理；结束时只收尾未完成片段。` : '正在完成第一段语音整理。') : sessionStage === 'error' ? '本轮尚未发送；可重新开始。' : exportStatus === 'error' ? (locale === 'zh' ? '本轮尚未确认归档。请保留此页面，点击「重新整理本轮」重试。' : 'Saving is unconfirmed. Keep this page open and click “Try again”.') : asrProgress.completed > 0 ? `后台已整理 ${asrProgress.completed} 段语音，不会打断当前推演。` : '画、圈、移动与语音会记录在这一轮。'}</strong>
           </>}
         </section>
       </div>
@@ -1265,7 +1248,7 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
             {storageLoading ? <p>{text.loadingArchive}</p> : storedRounds.length === 0 ? <p>{text.noArchive}</p> : storedRounds.map((round) => (
               <article className="storage-item" key={round.package_id}>
                 <div><strong>{new Date(round.exported_at).toLocaleString(locale === 'zh' ? 'zh-CN' : 'en-US')}</strong><span>{round.duration_ms ? `${Math.round(round.duration_ms / 1000)} ${text.seconds}` : text.unknownDuration} · {round.has_snapshot ? text.snapshot : text.noSnapshot} · {round.has_audio ? text.audio : text.noAudio}</span></div>
-                <div className="storage-item-actions"><span className={round.handoff?.delivered ? 'round-delivered' : deriveExportReceiptStatus(round.handoff) === 'failed' ? 'round-failed' : round.handoff?.accepted ? 'round-accepted' : 'round-local'}>{round.handoff?.delivered ? text.delivered : deriveExportReceiptStatus(round.handoff) === 'failed' ? text.sendFailed : round.handoff?.accepted ? text.sent : text.local}</span><button type="button" onClick={() => void deleteStoredRound(round)}>{text.delete}</button></div>
+                <div className="storage-item-actions"><span className={round.handoff?.delivered ? 'round-delivered' : deriveExportReceiptStatus(round.handoff) === 'failed' ? 'round-failed' : round.handoff?.accepted ? 'round-accepted' : 'round-local'}>{round.status === 'incomplete' ? (locale === 'zh' ? '归档不完整' : 'Incomplete') : round.handoff?.delivered ? text.delivered : deriveExportReceiptStatus(round.handoff) === 'failed' ? text.sendFailed : round.handoff?.accepted ? text.sent : text.local}</span><button type="button" onClick={() => void deleteStoredRound(round)}>{text.delete}</button></div>
               </article>
             ))}
           </div>

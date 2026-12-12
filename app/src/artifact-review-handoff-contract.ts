@@ -1,7 +1,7 @@
 import {
   replaySerializedReviewConfirmationLedger,
   type SerializedReviewConfirmationLedger,
-} from './artifact-review-confirmation-ledger'
+} from './artifact-review-confirmation-ledger.ts'
 
 type UnknownRecord = Record<string, unknown>
 type ArtifactReviewKind = 'pdf' | 'pptx'

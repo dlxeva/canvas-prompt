@@ -106,6 +106,8 @@ async function finishAndWait(page, expected = 'success', checkEndBoundary = fals
   if (expected === 'retry') {
     const retry = page.getByRole('button', { name: '重新整理本轮' });
     await retry.waitFor({ state: 'visible', timeout: 45_000 });
+    const guide = await page.locator('.guide').innerText();
+    assert(guide.includes('尚未确认归档') && !guide.includes('原始录音已保留'), 'Failed export claimed a confirmed archive.');
     return retry;
   }
   await page.getByRole('button', { name: '开始下一轮' }).waitFor({ state: 'visible', timeout: 60_000 });

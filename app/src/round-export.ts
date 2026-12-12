@@ -35,10 +35,14 @@ export function createRoundExporter(apiFetch: ApiFetch = protectedLocalApiFetch)
     const prior = active.get(key)
     if (prior) return prior
 
-    const post = async (body: unknown) => {
+    const post = async (body: unknown, traceCount?: number) => {
       const response = await apiFetch('/api/prompt-package', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', ...(retryHandoff ? { 'x-canvas-prompt-retry-handoff': '1' } : {}) },
+        headers: {
+          'content-type': 'application/json',
+          ...(retryHandoff ? { 'x-canvas-prompt-retry-handoff': '1' } : {}),
+          ...(traceCount !== undefined ? { 'x-canvas-prompt-trace-count': String(traceCount) } : {}),
+        },
         body: JSON.stringify(body),
       })
       const result = await response.json().catch(() => null) as RoundExportResult | null
@@ -66,7 +70,8 @@ export function createRoundExporter(apiFetch: ApiFetch = protectedLocalApiFetch)
           await upload(`/api/round-source-image/${packageId}/${encodeURIComponent(source.metadata.artifact_object_id)}`, source.blob, source.metadata.mime_type)
         }
         if (recordingToArchive) await upload(`/api/round-audio/${packageId}`, recordingToArchive.blob, recordingToArchive.blob.type || 'audio/webm')
-        for (const [index, segment] of splitRawTraceSegments(rawTrace).entries()) {
+        const traceSegments = splitRawTraceSegments(rawTrace)
+        for (const [index, segment] of traceSegments.entries()) {
           await upload(`/api/round-trace-segment/${packageId}/${String(index + 1).padStart(6, '0')}`, JSON.stringify(segment), 'application/json')
         }
         const body = new Blob([JSON.stringify(payload)], { type: 'application/json' })
@@ -77,7 +82,10 @@ export function createRoundExporter(apiFetch: ApiFetch = protectedLocalApiFetch)
             await upload(`/api/prompt-package-segment/${packageId}/${String(sequence++).padStart(6, '0')}`, body.slice(offset, offset + TRANSPORT_SEGMENT_BYTES), 'application/octet-stream')
           }
         }
-        return await post(usesPackageSegments ? { segmented_package: true, package_id: packageId } : payload)
+        return await post(usesPackageSegments ? {
+          segmented_package: true, package_id: packageId,
+          segment_count: Math.ceil(body.size / TRANSPORT_SEGMENT_BYTES), request_sha256: sha,
+        } : payload, traceSegments.length)
       } catch (originalError) {
         // A response can be lost after durable commit. Re-read once, never
         // blindly repeat media writes or implicitly authorize another handoff.

@@ -16,6 +16,37 @@ const arrow: TraceEvent = {
 }
 
 describe('Excalidraw process bridge', () => {
+  it('keeps a dwell on its original target when a smaller object appears later', () => {
+    const pointer = buildPointerTrack([{ t: 0, x: 30, y: 30 }, { t: 800, x: 30, y: 30 }])
+    const image: CanvasObject = {
+      object_id: 'obj_image', type: 'image', timestamp_ms: 0,
+      bounds: { x: 0, y: 0, width: 200, height: 200 }, properties: {},
+    }
+    const later = compactTraceToCognitiveEvents([{
+      ...arrow, at_ms: 1500, element: { ...arrow.element, type: 'rectangle', x: 10, y: 10, width: 50, height: 50 },
+    }])
+    const pkg = compilePromptPackage(later, '', '', { baseArtifacts: [image] }, undefined, pointer)
+    expect(pkg.pointer_track?.gestures[0].hit_object_id).toBe('obj_image')
+    expect(pointer.gestures[0].hit_object_id).toBeUndefined()
+    expect(compilePromptPackage([], '', '', {}, undefined, pointer).pointer_track?.gestures[0].hit_object_id).toBeUndefined()
+    expect(pkg.meta.duration_ms).toBe(1500)
+  })
+
+  it('does not merge separate visits into one false dwell', () => {
+    const pointer = buildPointerTrack([{ t: 0, x: 10, y: 10 }, { t: 3000, x: 250, y: 250 }])
+    expect(pointer.gestures).toHaveLength(0)
+  })
+
+  it('preserves trace order when creating and deleting an object within one millisecond', () => {
+    const text = { ...arrow, element: { ...arrow.element, type: 'text', semantic_content: '已撤回' } }
+    const pkg = compilePromptPackage(compactTraceToCognitiveEvents([text, { ...text, kind: 'delete' }]), '', '')
+    expect(pkg.objects).toHaveLength(0)
+    expect(pkg.timeline.map((item) => item.event_type)).toEqual(['text_create', 'delete'])
+    const restored = compilePromptPackage(compactTraceToCognitiveEvents([text, { ...text, kind: 'delete' }, text]), '', '')
+    expect(restored.objects).toHaveLength(1)
+    expect(new Set(restored.timeline.map((event) => event.event_id)).size).toBe(3)
+  })
+
   it('records a drawn arrow as geometry without inferring its meaning', () => {
     expect(compactTraceToCognitiveEvents([arrow])).toEqual([expect.objectContaining({
       type: 'arrow', semanticType: undefined, shapeType: 'arrow',
@@ -220,6 +251,17 @@ describe('Excalidraw process bridge', () => {
     const events = compactTraceToCognitiveEvents([stroke, growing])
     expect(events.some((event) => event.type === 'move')).toBe(false)
     expect(events).toContainEqual(expect.objectContaining({ type: 'stroke', shapeId: 'stroke_1' }))
+  })
+
+  it('keeps a drag at the beginning of a long utterance as an unresolved speech candidate', () => {
+    const drag = { at_ms: 2_000, kind: 'update' as const, previous_bounds: { x: 20, y: 30, width: 180, height: 60 }, element: { ...arrow.element, version: 2, x: 50 } }
+    const pkg = compilePromptPackage(compactTraceToCognitiveEvents([arrow, drag]), '这里先移动', '', {}, [
+      { segment_id: 'long', start_ms: 1800, end_ms: 21_000, text: '这里先移动', confidence: 0.9 },
+      { segment_id: 'far', start_ms: 22_000, end_ms: 23_000, text: '别的内容', confidence: 0.8 },
+    ])
+    expect(pkg.transform_bindings?.[0].speech_candidates).toEqual([
+      { segment_id: 'long', temporal_distance_ms: 0, resolution_status: 'unresolved' },
+    ])
   })
 
   it('marks simultaneous transforms as one multi-object gesture without inferring intent', () => {
@@ -427,6 +469,30 @@ describe('Excalidraw process bridge', () => {
       assertion_level: 'observation',
       resolution_status: 'unresolved',
     })])
+  })
+
+  it('uses visible overlap at mark time, not image insertion order, and abstains on ties', () => {
+    const full: CanvasObject = { object_id: 'obj_full', type: 'image', timestamp_ms: 0, bounds: { x: 0, y: 0, width: 200, height: 100 }, properties: {} }
+    const left = { ...full, object_id: 'obj_left', bounds: { ...full.bounds, width: 50 } }
+    const mark = { id: 'm', timestamp: 2000, type: 'region' as const, shapeId: 'm', shapeType: 'ellipse', data: { x: 40, y: 10, bbox_width: 40, bbox_height: 40 } }
+    const compile = (baseArtifacts: CanvasObject[]) => compilePromptPackage([mark], '', '', { baseArtifacts })
+    for (const images of [[full, left], [left, full]]) {
+      expect(compile(images).review_items?.[0].artifact_object_id).toBe('obj_full')
+    }
+    expect(compile([{ ...full, timestamp_ms: 2200 }]).review_items).toBeUndefined()
+    const tied = compile([full, { ...full, object_id: 'obj_duplicate' }])
+    expect(tied.review_items).toBeUndefined()
+    expect(tied.regions).toHaveLength(1)
+  })
+
+  it('does not give the speech from an ambiguous overlap to a different mark', () => {
+    const image: CanvasObject = { object_id: 'obj_full', type: 'image', timestamp_ms: 0, bounds: { x: 0, y: 0, width: 200, height: 100 }, properties: {} }
+    const left = { ...image, object_id: 'obj_left', bounds: { ...image.bounds, width: 50 } }
+    const mark = { id: 'm', timestamp: 1200, type: 'region' as const, shapeId: 'm', shapeType: 'ellipse', data: { x: 110, y: 10, bbox_width: 30, bbox_height: 40 } }
+    const tied = { ...mark, id: 'tied', shapeId: 'tied', timestamp: 3200, data: { ...mark.data, x: 10 } }
+    const pkg = compilePromptPackage([mark, tied], '这里', '', { baseArtifacts: [image, left] },
+      [{ segment_id: 's', start_ms: 3100, end_ms: 3300, text: '这里', confidence: 0.9 }])
+    expect(pkg.review_items).toEqual([expect.objectContaining({ artifact_object_id: 'obj_full', instruction: null })])
   })
 
   it('does not attach distant transcript text to an image mark', () => {

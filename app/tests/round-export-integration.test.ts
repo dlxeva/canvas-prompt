@@ -1,6 +1,6 @@
 import { createServer, request, type IncomingMessage, type ServerResponse } from 'node:http'
-import { randomUUID } from 'node:crypto'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -133,11 +133,88 @@ describe('round export over the real persistence/compile API', () => {
     expect(calls.some((path) => path.includes('/round-audio/'))).toBe(false)
   })
 
+  it('keeps deletion keyed to the actual directory and refuses a foreign manifest on retry', async () => {
+    const id = 'pp_misbound'
+    const exporting = createRoundExporter(apiFetch)
+    await exporting(input(id))
+    const path = resolve(root, '.canvas-prompt/board/rounds', id, 'round.json')
+    const manifest = JSON.parse(await readFile(path, 'utf8'))
+    await writeFile(path, JSON.stringify({ ...manifest, package_id: 'pp_lost' }))
+    const { rounds } = await (await apiFetch('/api/rounds', { method: 'GET' })).json()
+    expect(rounds).toContainEqual(expect.objectContaining({ package_id: id, status: 'incomplete' }))
+    expect((await apiFetch('/api/round-receipt/' + id, { method: 'POST' })).ok).toBe(false)
+    await expect(exporting(input(id))).rejects.toThrow()
+    expect(JSON.parse(await readFile(path, 'utf8')).package_id).toBe('pp_lost')
+  })
+
   it('does not resurrect a deleted round', async () => {
     const exporting = createRoundExporter(apiFetch)
     await exporting(input('pp_delete'))
     expect((await apiFetch('/api/rounds/pp_delete', { method: 'DELETE' })).ok).toBe(true)
+    expect((await apiFetch('/api/rounds/pp_delete', { method: 'DELETE' })).ok).toBe(true)
     await expect(exporting(input('pp_delete'))).rejects.toThrow('410')
+  })
+
+  it('refuses a missing segment even when the remaining bytes form valid JSON', async () => {
+    const id = 'pp_gap'
+    const parts = ['{"meta":{"package_id":"pp_gap"},"timeline":[', '],"objects":[],"strokes":[]}']
+    for (const [index, body] of parts.entries()) {
+      expect((await apiFetch(`/api/prompt-package-segment/${id}/00000${index * 2 + 1}`, {
+        method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body,
+      })).ok).toBe(true)
+    }
+    const result = await apiFetch('/api/prompt-package', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ segmented_package: true, package_id: id }),
+    })
+    expect(result.ok).toBe(false)
+    expect((await result.json()).error).toContain('分段')
+    expect(await readdir(resolve(root, '.canvas-prompt/board/rounds', id))).not.toContain('prompt-package.json')
+  })
+
+  it('preserves a Chinese character split across byte checkpoints and verifies the request digest', async () => {
+    const id = 'pp_utf8'
+    const payload = input(id, { intent_summary: '白板' }).packageToExport
+    const bytes = Buffer.from(JSON.stringify(payload))
+    const cut = bytes.indexOf('白') + 1
+    expect(cut).toBeGreaterThan(1)
+    for (const [index, body] of [bytes.subarray(0, cut), bytes.subarray(cut)].entries()) {
+      expect((await apiFetch(`/api/prompt-package-segment/${id}/00000${index + 1}`, {
+        method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: new Uint8Array(body),
+      })).ok).toBe(true)
+    }
+    const commit = (sha: string) => apiFetch('/api/prompt-package', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ segmented_package: true, package_id: id, segment_count: 2, request_sha256: sha }),
+    })
+    const dir = resolve(root, '.canvas-prompt/board/rounds', id)
+    expect((await commit('0'.repeat(64))).status).toBe(400)
+    expect(await readdir(dir)).not.toContain('prompt-package.json')
+    expect((await commit(await roundRequestSha256(payload))).ok).toBe(true)
+    expect(JSON.parse(await readFile(resolve(dir, 'prompt-package.json'), 'utf8')).intent_summary).toBe('白板')
+  })
+
+  it('rejects a missing final trace block and recovers the exact NDJSON digest on retry', async () => {
+    const id = 'pp_trace_tail'
+    const dir = resolve(root, '.canvas-prompt/board/rounds', id)
+    const events = [{ text: '画\n板' }, { text: '继续' }]
+    const put = (n: number) => apiFetch(`/api/round-trace-segment/${id}/00000${n}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify([events[n - 1]]),
+    })
+    const commit = () => apiFetch('/api/prompt-package', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-canvas-prompt-trace-count': '2' },
+      body: JSON.stringify(input(id).packageToExport),
+    })
+    expect((await put(1)).ok).toBe(true)
+    expect((await commit()).status).toBe(400)
+    expect(await readdir(dir)).not.toContain('round.json')
+    expect((await put(2)).ok).toBe(true)
+    expect((await commit()).ok).toBe(true)
+    const ndjson = events.map((event) => JSON.stringify(event) + '\n').join('')
+    expect(JSON.parse(await readFile(resolve(dir, 'raw-trace-manifest.json'), 'utf8'))).toMatchObject({
+      event_count: 2, uncompressed_bytes: Buffer.byteLength(ndjson),
+      content_sha256: createHash('sha256').update(ndjson).digest('hex'),
+    })
   })
 
   it('resumes a large segmented package after its staging segments were removed', async () => {

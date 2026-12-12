@@ -17,6 +17,54 @@ from validate_process_ir import validate_process_ir
 
 
 class LayoutTransformObservationTests(unittest.TestCase):
+    def test_spatial_directions_require_separation_on_that_axis(self):
+        def directions(x, y):
+            objects = [
+                {"object_id": name, "bounds": {"x": dx, "y": dy, "width": 50, "height": 30}}
+                for name, dx, dy in [("a", 0, 0), ("b", x, y)]
+            ]
+            return [r["relation"] for r in compile_process_ir({}, [], [], objects)["spatial_relations"]]
+
+        self.assertEqual(["left_of"], directions(200, 0))
+        self.assertEqual(["below"], directions(1, -200))
+        self.assertEqual(["right_of", "above"], directions(-200, 200))
+        self.assertEqual(["overlaps"], directions(0, 0))
+
+    def test_deixis_keeps_interval_edges_without_inventing_baseline_creations(self):
+        captions = [{"caption_id": "s1", "start_ms": 0, "end_ms": 1000, "text": "这里"},
+                    {"caption_id": "s2", "start_ms": 9000, "end_ms": 21000, "text": "这个"}]
+        objects = [{"object_id": name, "timestamp_ms": 0} for name in ("base", "target", "other")]
+        gestures = [{"gesture_id": "g1", "start_ms": 0, "end_ms": 900, "hit_object_id": "target"},
+                    {"gesture_id": "g2", "start_ms": 8900, "end_ms": 27000, "hit_object_id": "target"}]
+        events = [{"timestamp_ms": 20900, "object_id": "target"},
+                  {"timestamp_ms": 25001, "object_id": "other"}]
+        first, last = _reference_candidates(captions, events, objects, gestures)
+        self.assertEqual(["target"], [c["object_id"] for c in first["candidate_objects"]])
+        hit = first["candidate_objects"][0]
+        self.assertEqual(0, hit["pointer_evidence"][0]["start_ms"])
+        self.assertEqual(["pointer_hit"], hit["support"])
+        self.assertEqual(["target"], [c["object_id"] for c in last["candidate_objects"]])
+        self.assertEqual(["nearby_canvas_action", "pointer_hit"], last["candidate_objects"][0]["support"])
+        self.assertEqual("unresolved", last["resolution_status"])
+
+    def test_compact_references_keep_direct_hit_before_nearby_objects_and_skip_future_hits(self):
+        objects = [{"object_id": str(i), "timestamp_ms": 1200} for i in range(7)]
+        events = [{"object_id": obj["object_id"], "timestamp_ms": 1200} for obj in objects]
+        objects.append({"object_id": "target", "timestamp_ms": 0})
+        gestures = [{"gesture_id": f"g{i}", "hit_object_id": "target", "start_ms": i * 200,
+                     "end_ms": i * 200 + 150, "dwell_ms": 150} for i in range(4)]
+        gestures.append({"gesture_id": "early", "hit_object_id": "0", "start_ms": 0, "end_ms": 600})
+        refs = _reference_candidates([{"start_ms": 0, "end_ms": 1300, "text": "这个"}], events, objects, gestures)
+        hits = refs[0]["candidate_objects"]
+        self.assertEqual("target", hits[0]["object_id"])
+        self.assertEqual(5, len(hits))
+        self.assertEqual(4, len(hits[0]["pointer_evidence"]))
+        self.assertTrue(all("pointer_hit" not in hit["support"] for hit in hits[1:]))
+        compact = build_structural_observations({"reference_candidates": refs, "objects": objects})
+        ref = compact["reference_candidates"][0]
+        self.assertEqual("unresolved", ref["resolution_status"])
+        self.assertEqual(hits[0]["pointer_evidence"][:3], ref["candidate_objects"][0]["pointer_evidence"])
+
     def test_real_handwritten_anchor_modes_preserve_arrow_and_region_evidence(self):
         fixture_path = MODULE_DIR / "fixtures" / "handwriting-visual-anchor-modes.json"
         package = json.loads(fixture_path.read_text(encoding="utf-8"))
@@ -242,7 +290,7 @@ class LayoutTransformObservationTests(unittest.TestCase):
         package = {"meta": {"package_id": "pp_circle"}, "strokes": []}
         current = compile_process_ir(package, [], [], [])
         self.assertEqual("process-ir-v0.8", current["schema_version"])
-        self.assertEqual("process-ir-compiler-v0.7", current["source"]["compiler_version"])
+        self.assertEqual("process-ir-compiler-v0.8", current["source"]["compiler_version"])
         self.assertEqual([], validate_process_ir(current))
 
         legacy = deepcopy(current)

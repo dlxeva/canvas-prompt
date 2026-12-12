@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
-import { registerCanvasApi } from './canvas-api'
+import { registerCanvasApi } from './canvas-api.ts'
 
 function canvasApiPlugin(): Plugin {
   const token = randomBytes(32).toString('base64url')

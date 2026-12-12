@@ -2,12 +2,12 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { ViteDevServer } from 'vite'
-import { handlePptxReviewRender } from './pptx-review-endpoint'
-import { enforceProtectedLocalApi, isJsonRequest, rejectLocalApiRequest, type LocalApiSecurity } from './local-api-guard'
-import { isArtifactReviewHandoffPayload } from './src/artifact-review-handoff-contract'
-import { replaySerializedReviewConfirmationLedger, type SerializedReviewConfirmationLedger } from './src/artifact-review-confirmation-ledger'
-import { compileArtifactReviewProposal } from './src/artifact-review-proposal'
-import { handleArtifactReviewVisualEvidence } from './artifact-review-visual-persistence'
+import { handlePptxReviewRender } from './pptx-review-endpoint.ts'
+import { enforceProtectedLocalApi, isJsonRequest, rejectLocalApiRequest, type LocalApiSecurity } from './local-api-guard.ts'
+import { isArtifactReviewHandoffPayload } from './src/artifact-review-handoff-contract.ts'
+import { replaySerializedReviewConfirmationLedger, type SerializedReviewConfirmationLedger } from './src/artifact-review-confirmation-ledger.ts'
+import { compileArtifactReviewProposal } from './src/artifact-review-proposal.ts'
+import { handleArtifactReviewVisualEvidence } from './artifact-review-visual-persistence.ts'
 
 type UnknownRecord = Record<string, unknown>
 type HandoffRequest = { package: unknown; confirmationLedger?: SerializedReviewConfirmationLedger }

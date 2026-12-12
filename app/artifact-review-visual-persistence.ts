@@ -2,7 +2,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { prepareVisualEvidenceManifest, visualEvidenceLimits, type VisualEvidenceManifest } from './src/artifact-review-visual-evidence'
+import { prepareVisualEvidenceManifest, visualEvidenceLimits, type VisualEvidenceManifest } from './src/artifact-review-visual-evidence.ts'
 
 type UnknownRecord = Record<string, unknown>
 
