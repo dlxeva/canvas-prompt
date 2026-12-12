@@ -746,7 +746,7 @@ function extractDeletions(events: CognitiveEvent[]): Deletion[] {
         target_type: targetType,
         target_id: e.shapeId,
         method: e.semanticType === 'cross_out' ? 'cross_out' as const : 'unknown' as const,
-        reason: typeof e.data.text === 'string' ? e.data.text : undefined,
+        // Native text describes the removed object, never the author's motive.
       } satisfies Deletion
     })
 }

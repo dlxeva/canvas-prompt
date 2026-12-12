@@ -42,6 +42,8 @@ describe('Excalidraw process bridge', () => {
     const pkg = compilePromptPackage(compactTraceToCognitiveEvents([text, { ...text, kind: 'delete' }]), '', '')
     expect(pkg.objects).toHaveLength(0)
     expect(pkg.timeline.map((item) => item.event_type)).toEqual(['text_create', 'delete'])
+    expect(pkg.deletions?.[0]).toMatchObject({ target_id: text.element.id, method: 'unknown' })
+    expect(pkg.deletions?.[0]).not.toHaveProperty('reason')
     const restored = compilePromptPackage(compactTraceToCognitiveEvents([text, { ...text, kind: 'delete' }, text]), '', '')
     expect(restored.objects).toHaveLength(1)
     expect(new Set(restored.timeline.map((event) => event.event_id)).size).toBe(3)

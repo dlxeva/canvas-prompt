@@ -246,7 +246,7 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
   // Do not probe the default port before runtime identity tells us which
   // isolated ASR instance this canvas owns. Otherwise a cold start can briefly
   // look like "audio only" (or accidentally observe another app's ASR).
-  const [asrRuntimeResolved, setAsrRuntimeResolved] = useState(false)
+  const [asrEnabled, setAsrEnabled] = useState<boolean | null>(null)
   const [compiledPackage, setCompiledPackage] = useState<PromptPackage | null>(null)
   const [lastRecording, setLastRecording] = useState<RecordingResult | null>(null)
   const [exportStatus, setExportStatus] = useState<ExportStatus>('idle')
@@ -302,13 +302,15 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
       .then(async (response) => response.ok ? await response.json() as { asr_url?: string | null; asr_enabled?: boolean } : null)
       .then((identity) => {
         if (typeof identity?.asr_url === 'string') setAsrEndpoint(identity.asr_url)
-        setAsrPreparing(identity?.asr_enabled !== false)
+        const enabled = identity?.asr_enabled !== false
+        setAsrEnabled(enabled)
+        if (!enabled) setAsrPreparing(false)
       })
-      .catch(() => undefined)
-      .finally(() => setAsrRuntimeResolved(true))
+      .catch(() => setAsrEnabled(true))
   }, [])
 
   const refreshAsrAvailability = useCallback(async () => {
+    if (!asrEnabled) return false
     try {
       asrClient.setBaseUrl(asrEndpoint)
       const health = await asrClient.health()
@@ -327,14 +329,14 @@ export default function App({ locale, onLocaleChange, onOpenArtifactReview, onCa
       setAsrAvailable(false)
       return false
     }
-  }, [asrEndpoint])
+  }, [asrEnabled, asrEndpoint])
 
   useEffect(() => {
-    if (!asrRuntimeResolved) return
+    if (!asrEnabled) return
     void refreshAsrAvailability()
     const timer = window.setInterval(() => { void refreshAsrAvailability() }, 5_000)
     return () => window.clearInterval(timer)
-  }, [asrRuntimeResolved, refreshAsrAvailability])
+  }, [asrEnabled, refreshAsrAvailability])
 
   // A cold model download can take several minutes. During that time the
   // canvas remains visible, but a session cannot begin and falsely promise
