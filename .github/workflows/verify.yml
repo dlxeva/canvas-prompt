@@ -6,6 +6,18 @@ on:
 
 jobs:
   verify:
+    # Keep the exact check name required by main, even with an OS matrix.
+    needs: platforms
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Require every platform to pass
+        run: test "${{ needs.platforms.result }}" = success
+
+  platforms:
+    name: verify (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
