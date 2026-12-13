@@ -2,15 +2,17 @@ import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs
 import { execFile } from 'node:child_process'
 import { dirname, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
-import { gzipSync, gunzipSync } from 'node:zlib'
+import { gzipSync } from 'node:zlib'
+import { readSegmentedPackage, summarizeTraceSegments } from './round-segments.ts'
+import { archiveMatches, isTombstoned, manifestMatches, readJson, readPackage, RoundSubmissionError } from './round-integrity.mjs'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import type { ViteDevServer } from 'vite'
-import { registerArtifactReviewPersistence } from './artifact-review-persistence'
+import { registerArtifactReviewPersistence } from './artifact-review-persistence.ts'
 import { handoffToMainThread } from './codex-main-thread-handoff.mjs'
 import { deleteRoundAndUpdateLatest, mutateRound, withRoundLock, writeFileAtomically } from './round-store.mjs'
 import { submitImmutableRound } from './round-submission.mjs'
-import { canonicalRoundRequest } from './src/round-request-identity'
+import { canonicalRoundRequest } from './src/round-request-identity.ts'
 import { resolveConversationScope } from './conversation-scope.mjs'
 import {
   authorizeProtectedLocalRead,
@@ -22,7 +24,7 @@ import {
   normalizedMediaType,
   rejectLocalApiRequest,
   type LocalApiSecurity,
-} from './local-api-guard'
+} from './local-api-guard.ts'
 
 const configDir = dirname(fileURLToPath(import.meta.url))
 const configuredProjectDir = process.env.CANVAS_PROMPT_PROJECT_DIR
@@ -133,7 +135,7 @@ const MAX_PACKAGE_SEGMENT_BYTES = 5 * 1024 * 1024
 const MAX_SEGMENTED_PACKAGE_BYTES = 256 * 1024 * 1024
 
 function safePackageId(packageId: string) {
-  return /^[a-zA-Z0-9_-]+$/.test(packageId)
+  return typeof packageId === 'string' && /^[a-zA-Z0-9_-]+$/.test(packageId)
 }
 
 async function pathExists(path: string) {
@@ -169,34 +171,31 @@ async function persistCanvasSnapshots(payload: { canvas_snapshot?: { final?: { u
   return { snapshotPath, keyframePaths }
 }
 
-async function persistRawTrace(rawTrace: unknown, roundPath: string) {
-  const segmentDir = resolve(roundPath, 'raw-trace-segments')
-  const persistedSegments = (await readdir(segmentDir, { withFileTypes: true }).catch(() => []))
-    .filter((entry) => entry.isFile() && /^\d{6}\.json\.gz$/.test(entry.name))
-    .map((entry) => entry.name)
-    .sort()
-  if (!Array.isArray(rawTrace) && persistedSegments.length === 0) return null
-  const chunks = Array.isArray(rawTrace)
-    ? [Buffer.from(rawTrace.map((event) => JSON.stringify(event)).join('\n') + (rawTrace.length ? '\n' : ''), 'utf8')]
-    : await Promise.all(persistedSegments.map(async (name) => gunzipSync(await readFile(resolve(segmentDir, name)))))
-  const eventCount = chunks.reduce((total, chunk) => total + chunk.toString('utf8').split('\n').filter(Boolean).length, 0)
-  const uncompressedBytes = chunks.reduce((total, chunk) => total + chunk.byteLength, 0)
-  const hash = createHash('sha256')
-  chunks.forEach((chunk) => hash.update(chunk))
-  const compressed = Array.isArray(rawTrace) ? gzipSync(chunks[0]) : null
-  if (compressed) await writeFile(resolve(roundPath, 'raw-trace.ndjson.gz'), compressed)
+async function persistRawTrace(rawTrace: unknown, roundPath: string, expected?: number) {
+  let summary
+  if (Array.isArray(rawTrace)) {
+    // Legacy clients supplied an inline trace instead of checkpoints.
+    const chunk = Buffer.from(rawTrace.map((event) => JSON.stringify(event)).join('\n') + (rawTrace.length ? '\n' : ''))
+    const compressed = gzipSync(chunk)
+    await writeFile(resolve(roundPath, 'raw-trace.ndjson.gz'), compressed)
+    summary = {
+      event_count: rawTrace.length,
+      uncompressed_bytes: chunk.length,
+      compressed_bytes: compressed.length,
+      content_sha256: createHash('sha256').update(chunk).digest('hex'),
+    }
+  } else {
+    summary = await summarizeTraceSegments(resolve(roundPath, 'raw-trace-segments'), expected)
+    if (!summary) return null
+  }
   const manifest = {
     schema_version: 'excalidraw-trace-v1',
     compression: 'gzip',
-    event_count: eventCount,
-    uncompressed_bytes: uncompressedBytes,
-    compressed_bytes: compressed ? compressed.byteLength : (await Promise.all(persistedSegments.map(async (name) => (await stat(resolve(segmentDir, name))).size))).reduce((total, size) => total + size, 0),
-    content_sha256: hash.digest('hex'),
-    segments: persistedSegments.length ? persistedSegments : undefined,
+    ...summary,
     retention: 'local_round_archive_only',
     model_context: 'excluded',
   }
-  await writeFile(resolve(roundPath, 'raw-trace-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+  await writeFileAtomically(resolve(roundPath, 'raw-trace-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`)
   return manifest
 }
 
@@ -305,10 +304,12 @@ export function registerCanvasApi(server: Pick<ViteDevServer, 'middlewares'>, se
     if (!isJsonRequest(req.headers)) { rejectLocalApiRequest(res, 415, 'Trace segment requires application/json.'); return }
     let body = ''
     const maxBytes = 5 * 1024 * 1024
+    let bodyBytes = 0
     req.setEncoding('utf8')
     req.on('data', (chunk) => {
-      body += chunk
-      if (Buffer.byteLength(body, 'utf8') > maxBytes) req.destroy(new Error('过程快照超过 5MB 限制'))
+      bodyBytes += Buffer.byteLength(chunk, 'utf8')
+      if (bodyBytes > maxBytes) req.destroy(new Error('过程快照超过 5MB 限制'))
+      else body += chunk
     })
     req.on('error', (error) => { res.statusCode = 413; res.end(error.message) })
     req.on('end', async () => {
@@ -427,11 +428,12 @@ export function registerCanvasApi(server: Pick<ViteDevServer, 'middlewares'>, se
       const rounds = (await Promise.all(entries.filter((entry) => entry.isDirectory()).map(async (entry): Promise<RoundRecord | null> => {
         try {
           const roundPath = resolve(roundsDir, entry.name)
+          if (!safePackageId(entry.name) || await isTombstoned(roundPath, entry.name)) return null
           const files = await readdir(roundPath)
           let raw: RoundManifest | null = null
           let handoff: HandoffResult | null = null
           try {
-            raw = JSON.parse(await readFile(resolve(roundPath, 'round.json'), 'utf8')) as RoundManifest
+            raw = await readJson(resolve(roundPath, 'round.json')) as RoundManifest | null
           } catch {
             // A browser or server interruption can happen after the audio is
             // durably written but before the package is compiled. It is still
@@ -443,7 +445,7 @@ export function registerCanvasApi(server: Pick<ViteDevServer, 'middlewares'>, se
             // Historical rounds may only carry the original round.json
             // receipt. New handoffs own their final status in handoff.json.
           }
-          if (!raw) {
+          if (!raw || !manifestMatches(raw, entry.name)) {
             const info = await stat(roundPath)
             return {
               package_id: entry.name,
@@ -456,7 +458,7 @@ export function registerCanvasApi(server: Pick<ViteDevServer, 'middlewares'>, se
           }
           const exportedAt = raw.exported_at ?? (await stat(roundPath)).birthtime.toISOString()
           return {
-            package_id: raw.package_id ?? entry.name,
+            package_id: entry.name,
             exported_at: exportedAt,
             duration_ms: raw.duration_ms ?? null,
             status: handoff?.status ?? raw.status ?? 'unknown',
@@ -487,18 +489,21 @@ export function registerCanvasApi(server: Pick<ViteDevServer, 'middlewares'>, se
     const roundPath = resolve(roundsDir, packageId)
     try {
       const receipt = await withRoundLock(roundPath, async () => {
-        if (await pathExists(resolve(roundsDir, '..', 'deleted-rounds', `${packageId}.json`))) throw Object.assign(new Error('本轮已删除'), { code: 'ROUND_GONE' })
-        const manifest = JSON.parse(await readFile(resolve(roundPath, 'round.json'), 'utf8'))
+        if (await isTombstoned(roundPath, packageId)) throw new RoundSubmissionError('ROUND_GONE', '本轮已删除')
+        const manifest = await readJson(resolve(roundPath, 'round.json'))
+        if (!manifest) throw Object.assign(new Error('本轮尚未提交'), { code: 'ENOENT' })
+        if (!manifestMatches(manifest, packageId)) throw new RoundSubmissionError('ROUND_INCOMPLETE', '本轮标识不一致')
         if (manifest.engine?.ok !== true) return { committed: false }
-        const payload = JSON.parse(await readFile(resolve(roundPath, 'prompt-package.json'), 'utf8'))
-        return { committed: true, request_sha256: createHash('sha256').update(canonicalRoundRequest(payload)).digest('hex') }
+        const record = await readPackage(resolve(roundPath, 'prompt-package.json'))
+        if (!record || !archiveMatches(manifest, record, packageId)) throw new RoundSubmissionError('ROUND_INCOMPLETE', '本轮档案不一致')
+        return { committed: true, request_sha256: createHash('sha256').update(canonicalRoundRequest(record.value)).digest('hex') }
       })
       res.setHeader('content-type', 'application/json')
       res.setHeader('cache-control', 'no-store')
       res.end(JSON.stringify(receipt))
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
-      rejectLocalApiRequest(res, code === 'ENOENT' ? 404 : code === 'ROUND_GONE' ? 410 : 500, '无法读取本轮归档回执')
+      rejectLocalApiRequest(res, code === 'ENOENT' ? 404 : code === 'ROUND_GONE' ? 410 : code === 'ROUND_INCOMPLETE' ? 409 : 500, '无法读取本轮归档回执')
     }
   })
 
@@ -508,19 +513,26 @@ export function registerCanvasApi(server: Pick<ViteDevServer, 'middlewares'>, se
     if (!isJsonRequest(req.headers)) { rejectLocalApiRequest(res, 415, 'Prompt Package requires application/json.'); return }
     let body = ''
     const maxPayloadBytes = 32 * 1024 * 1024
+    let bodyBytes = 0
     req.setEncoding('utf8')
     req.on('data', (chunk) => {
-      body += chunk
-      if (Buffer.byteLength(body, 'utf8') > maxPayloadBytes) {
+      bodyBytes += Buffer.byteLength(chunk, 'utf8')
+      if (bodyBytes > maxPayloadBytes) {
         res.statusCode = 413
         res.setHeader('content-type', 'application/json')
-        res.end(JSON.stringify({ ok: false, error: '本轮画布包超过 32MB 限制；原始录音已保留在本地档案。' }))
+        res.end(JSON.stringify({ ok: false, error: '本轮画布包超过 32MB 限制，无法确认归档。' }))
         req.destroy()
+        return
       }
+      body += chunk
     })
     req.on('end', async () => {
       try {
-        const envelope = JSON.parse(body) as { segmented_package?: boolean; resume_round?: boolean; request_sha256?: string; package_id?: string }
+        const envelope = JSON.parse(body) as { segmented_package?: boolean; segment_count?: number; resume_round?: boolean; request_sha256?: string; package_id?: string }
+        const traceCount = req.headers['x-canvas-prompt-trace-count']
+        if (traceCount !== undefined && (typeof traceCount !== 'string' || !/^\d{1,6}$/.test(traceCount))) {
+          throw new Error('过程分段数量无效。')
+        }
         if (envelope.resume_round === true && envelope.segmented_package === true) {
           res.writeHead(400, { 'content-type': 'application/json' })
           res.end(JSON.stringify({ ok: false, error: '请选择一种归档传输方式。' }))
@@ -542,15 +554,11 @@ export function registerCanvasApi(server: Pick<ViteDevServer, 'middlewares'>, se
           const packageId = envelope.package_id ?? ''
           if (!safePackageId(packageId)) throw new Error('分段上下文缺少安全的 package_id。')
           const segmentDir = resolve(roundsDir, packageId, 'package-segments')
-          const names = (await readdir(segmentDir, { withFileTypes: true }).catch(() => []))
-            .filter((entry) => entry.isFile() && /^\d{6}\.part$/.test(entry.name))
-            .map((entry) => entry.name)
-            .sort()
-          if (names.length === 0) throw new Error('未找到本轮上下文检查点。')
-          const parts = await Promise.all(names.map((name) => readFile(resolve(segmentDir, name))))
-          const total = parts.reduce((sum, part) => sum + part.byteLength, 0)
-          if (total > MAX_SEGMENTED_PACKAGE_BYTES) throw new Error('本轮上下文超过 256MB 本地归档上限。')
-          received = JSON.parse(Buffer.concat(parts).toString('utf8')) as typeof received
+          received = await readSegmentedPackage(segmentDir, MAX_SEGMENTED_PACKAGE_BYTES, envelope.segment_count)
+          if (envelope.request_sha256 !== undefined &&
+              createHash('sha256').update(canonicalRoundRequest(received)).digest('hex') !== envelope.request_sha256) {
+            throw new Error('上下文分段内容不一致，请重试。')
+          }
           if (received.meta?.package_id !== packageId) throw new Error('上下文检查点与本轮标识不一致。')
         }
         const rawTrace = received.source?.trace
@@ -586,7 +594,7 @@ export function registerCanvasApi(server: Pick<ViteDevServer, 'middlewares'>, se
             roundPath, latestPackagePath, serializedPackage: serialized, packageId,
             durationMs: payload.meta?.duration_ms ?? null,
             persistArtifacts: async () => {
-              const rawTraceManifest = await persistRawTrace(rawTrace, roundPath)
+              const rawTraceManifest = await persistRawTrace(rawTrace, roundPath, traceCount === undefined ? undefined : Number(traceCount))
               const snapshots = await persistCanvasSnapshots(payload, roundPath)
               const sourceImages = await existingRoundArtifacts(roundPath)
               return { rawTraceManifest, ...snapshots, sourceImagePaths: sourceImages.sourceImagePaths }

@@ -49,6 +49,39 @@ test('latest fallback skips newer rounds whose engine compile failed', async (t)
   assert.equal(JSON.parse(await readFile(latest, 'utf8')).meta.package_id, 'round_success')
 })
 
+test('repeated delete cannot erase the original tombstone and reopen a stale ID', async (t) => {
+  const root = await mkdtemp(resolve(tmpdir(), 'canvas-round-repeat-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await setupRound(root, 'repeat', '2026-01-01T00:00:00Z', 'ok')
+  const args = { roundsDir: resolve(root, 'rounds'), latestPackagePath: resolve(root, 'latest-prompt-package.json'), packageId: 'repeat' }
+  const tombstone = resolve(root, 'deleted-rounds/repeat.json')
+  await deleteRoundAndUpdateLatest(args)
+  const before = await readFile(tombstone, 'utf8')
+  await deleteRoundAndUpdateLatest(args)
+  assert.equal(await readFile(tombstone, 'utf8'), before)
+})
+
+test('rewinding latest skips damaged, wrong-identity and tombstoned archives', async (t) => {
+  const root = await mkdtemp(resolve(tmpdir(), 'canvas-rewind-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const latest = resolve(root, 'latest-prompt-package.json')
+  const rounds = resolve(root, 'rounds')
+  const ids = ['safe', 'wrong_id', 'missing_id', 'broken', 'wrong_hash', 'deleted', 'latest']
+  for (const [i, id] of ids.entries()) {
+    await setupRound(root, id, new Date(i * 1000).toISOString(), id)
+  }
+  await writeFile(resolve(rounds, 'wrong_id/prompt-package.json'), '{"meta":{"package_id":"foreign"}}')
+  await writeFile(resolve(rounds, 'missing_id/prompt-package.json'), '{}')
+  await writeFile(resolve(rounds, 'broken/prompt-package.json'), '{')
+  const manifest = resolve(rounds, 'wrong_hash/round.json')
+  await writeFile(manifest, JSON.stringify({ ...JSON.parse(await readFile(manifest)), content_sha256: '0'.repeat(64) }))
+  await mkdir(resolve(root, 'deleted-rounds'))
+  await writeFile(resolve(root, 'deleted-rounds/deleted.json'), '{')
+  await writeFile(latest, await readFile(resolve(rounds, 'latest/prompt-package.json')))
+  await deleteRoundAndUpdateLatest({ roundsDir: rounds, latestPackagePath: latest, packageId: 'latest' })
+  assert.deepEqual(await readFile(latest), await readFile(resolve(rounds, 'safe/prompt-package.json')))
+})
+
 test('concurrent atomic writes use collision-proof temporary paths', async (t) => {
   const root = await mkdtemp(resolve(tmpdir(), 'canvas-round-store-'))
   t.after(() => rm(root, { recursive: true, force: true }))

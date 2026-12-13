@@ -11,14 +11,14 @@ export function splitRawTraceSegments<T>(events: readonly T[], maxBytes = RAW_TR
   let current: T[] = []
   let currentBytes = 2 // JSON array brackets
   for (const event of events) {
-    const eventBytes = encoder.encode(JSON.stringify(event)).byteLength + (current.length ? 1 : 0)
-    if (current.length > 0 && currentBytes + eventBytes > maxBytes) {
+    const eventBytes = encoder.encode(JSON.stringify(event)).byteLength
+    if (current.length > 0 && currentBytes + 1 + eventBytes > maxBytes) {
       segments.push(current)
       current = []
       currentBytes = 2
     }
     current.push(event)
-    currentBytes += encoder.encode(JSON.stringify(event)).byteLength + (current.length > 1 ? 1 : 0)
+    currentBytes += eventBytes + (current.length > 1 ? 1 : 0)
   }
   if (current.length > 0) segments.push(current)
   return segments

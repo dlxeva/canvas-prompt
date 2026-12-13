@@ -106,6 +106,8 @@ async function finishAndWait(page, expected = 'success', checkEndBoundary = fals
   if (expected === 'retry') {
     const retry = page.getByRole('button', { name: '重新整理本轮' });
     await retry.waitFor({ state: 'visible', timeout: 45_000 });
+    const guide = await page.locator('.guide').innerText();
+    assert(guide.includes('尚未确认归档') && !guide.includes('原始录音已保留'), 'Failed export claimed a confirmed archive.');
     return retry;
   }
   await page.getByRole('button', { name: '开始下一轮' }).waitFor({ state: 'visible', timeout: 60_000 });
@@ -217,7 +219,9 @@ async function runRound({ mode, behavior }) {
       ],
     });
     const context = await browser.newContext({ locale: 'zh-CN', permissions: ['microphone'], viewport: { width: 1280, height: 720 } });
+    let disabledAsrRequests = 0;
     await context.route('http://127.0.0.1:18080/**', async (route) => {
+      disabledAsrRequests++;
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: 'disabled', whisper_loaded: false, canvas_prompt_asr: false }) });
     });
     await context.route(`${origin}/api/**`, async (route) => {
@@ -353,6 +357,7 @@ async function runRound({ mode, behavior }) {
     assert(allRounds.length === 2, `Next round isolation expected two immutable rounds, got ${allRounds.length}.`);
     assert(second.rawPackage.meta?.package_id === secondPackageId && first.rawPackage.meta?.package_id !== secondPackageId, 'Next round package contents crossed the first-round identity boundary.');
     assert(counters.packageIds.size >= 2, `Protected API requests did not expose two round identities: ${JSON.stringify(counters)}`);
+    assert(disabledAsrRequests === 0, 'ASR-disabled rounds must not contact a local speech service.');
     const relevantErrors = diagnostics.errors.filter((entry) => {
       if ((behavior === 'upload-retry' || behavior === 'partial-media') && entry.includes('status of 503')) return false;
       return true;

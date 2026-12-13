@@ -61,8 +61,22 @@ else
   PROMPT_PACKAGE_PATH="${CANVAS_DATA_HOME}/.canvas-prompt/conversations/${THREAD_SCOPE_KEY}/latest-prompt-package.json"
 fi
 
-port_pids() {
-  lsof -nP -tiTCP:"$1" -sTCP:LISTEN 2>/dev/null || true
+port_is_available() {
+  # PID visibility is optional (notably in Git Bash). An empty PID lookup
+  # does not establish availability. Test the exact Vite bind address.
+  if command -v lsof >/dev/null && [[ -n "$(lsof -nP -tiTCP:"$1" -sTCP:LISTEN 2>/dev/null)" ]]; then
+    return 1
+  fi
+  python3 -c '
+import socket, sys
+with socket.socket() as probe:
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    try:
+        probe.bind(("127.0.0.1", int(sys.argv[1])))
+    except OSError:
+        sys.exit(1)
+' "$1"
 }
 
 runtime_identity() {
@@ -72,10 +86,12 @@ runtime_identity() {
   printf '%s' "$identity"
 }
 
-is_canvas_runtime_identity() {
+is_compatible_single_board_identity() {
   local identity="$1"
   printf '%s' "$identity" | python3 -c '
+import hashlib
 import json
+import os
 import re
 import sys
 
@@ -94,28 +110,13 @@ if not isinstance(service_version, str) or not re.fullmatch(
 ):
     raise SystemExit(1)
 
-if value.get("storage_kind") not in {"single_board", "project", "conversation"}:
+if value.get("storage_kind") != "single_board":
     raise SystemExit(1)
 
 delivery_mode = value.get("delivery_mode")
 if delivery_mode not in {None, "", "codex", "workbuddy", "local"}:
     raise SystemExit(1)
-' 2>/dev/null
-}
-
-is_compatible_single_board_identity() {
-  local identity="$1"
-  is_canvas_runtime_identity "$identity" || return 1
-  printf '%s' "$identity" | python3 -c '
-import hashlib
-import json
-import os
-import sys
-
-value = json.load(sys.stdin)
-if value.get("storage_kind") != "single_board":
-    raise SystemExit(1)
-if not value["service_version"].startswith("0.1."):
+if not service_version.startswith("0.1."):
     raise SystemExit(1)
 expected_scope = hashlib.sha256(os.path.abspath(os.path.join(sys.argv[1], ".canvas-prompt", "board")).encode()).hexdigest()
 actual_scope = value.get("storage_scope_key")
@@ -133,20 +134,7 @@ if value.get("thread_scope_key") not in {None, ""}:
     raise SystemExit(1)
 if value.get("session_scope_key") not in {None, ""}:
     raise SystemExit(1)
-' "$CANVAS_DATA_HOME" "${CANVAS_PROMPT_DATA_HOME:-}"
-}
-
-is_healthy_canvas() {
-  local candidate="$1"
-  local pid page identity
-
-  pid="$(port_pids "$candidate" | head -n 1)"
-  [ -n "$pid" ] || return 1
-
-  page="$(curl --silent --show-error --max-time 1 "http://127.0.0.1:${candidate}/" 2>/dev/null || true)"
-  [[ "$page" == *"<title>Canvas Prompt</title>"* ]] || return 1
-  identity="$(runtime_identity "$candidate")" || return 1
-  is_canvas_runtime_identity "$identity"
+' "$CANVAS_DATA_HOME" "${CANVAS_PROMPT_DATA_HOME:-}" 2>/dev/null
 }
 
 # The user has one private active board (single_board). Any healthy Canvas
@@ -154,8 +142,9 @@ is_healthy_canvas() {
 # (Codex / WorkBuddy / local) started it. The delivery_mode field is retained
 # as internal diagnostic information but is NOT a routing key or reuse gate.
 is_reusable_canvas() {
-  local candidate="$1" identity
-  is_healthy_canvas "$candidate" || return 1
+  local candidate="$1" page identity
+  page="$(curl --silent --show-error --max-time 1 "http://127.0.0.1:${candidate}/" 2>/dev/null)" || return 1
+  [[ "$page" == *"<title>Canvas Prompt</title>"* ]] || return 1
   identity="$(runtime_identity "$candidate")" || return 1
   is_compatible_single_board_identity "$identity"
 }
@@ -200,7 +189,7 @@ select_port() {
   candidate="$PORT"
   attempts=0
   while [ "$attempts" -lt 20 ]; do
-    if [ -z "$(port_pids "$candidate")" ]; then
+    if port_is_available "$candidate"; then
       printf '%s' "$candidate"
       return 0
     fi
@@ -312,7 +301,7 @@ if wait_until_ready; then report_ready; fi
 # remains free. Never stop an unrelated listener to make the fallback work.
 if [[ "$LAUNCHCTL_OK" == "true" ]]; then
   launchctl bootout "gui/$(id -u)/${SERVICE_LABEL}" >/dev/null 2>&1 || true
-  if [ -z "$(port_pids "$PORT")" ]; then
+  if port_is_available "$PORT"; then
     echo "Background service did not start; retrying directly from this session." >&2
     start_direct
     if wait_until_ready; then report_ready; fi

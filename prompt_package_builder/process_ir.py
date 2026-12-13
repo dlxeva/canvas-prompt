@@ -28,7 +28,7 @@ except ModuleNotFoundError:  # pragma: no cover - exercised by adapter import mo
 # Raw Prompt Packages remain the source of truth, so historical packages are
 # recompiled rather than mutating persisted IR snapshots in place.
 SCHEMA_VERSION = "process-ir-v0.8"
-COMPILER_VERSION = "process-ir-compiler-v0.7"
+COMPILER_VERSION = "process-ir-compiler-v0.8"
 MAX_SPATIAL_RELATIONS = 300
 MAX_INK_RELATION_CANDIDATES = 100
 MAX_INK_CIRCLE_CANDIDATES = 100
@@ -124,7 +124,10 @@ def _spatial_relations(objects: list[dict[str, Any]]) -> list[dict[str, Any]]:
             horizontal_overlap = max(0.0, min(lright, rright) - max(lx, rx))
             vertical_overlap = max(0.0, min(lbottom, rbottom) - max(ly, ry))
             pair = {"object_ids": [left["object_id"], right["object_id"]], "assertion_level": "observation"}
-            if lx <= rx and ly <= ry and lright >= rright and lbottom >= rbottom:
+            if left_rect == right_rect:
+                if lw and lh:
+                    relations.append({**pair, "relation": "overlaps", "confidence": 0.9})
+            elif lx <= rx and ly <= ry and lright >= rright and lbottom >= rbottom:
                 relations.append({**pair, "relation": "contains", "confidence": 0.98})
             elif rx <= lx and ry <= ly and rright >= lright and rbottom >= lbottom:
                 relations.append({**pair, "relation": "contained_by", "confidence": 0.98})
@@ -137,14 +140,11 @@ def _spatial_relations(objects: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     relations.append({**pair, "relation": "near", "confidence": 0.7})
             if len(relations) >= MAX_SPATIAL_RELATIONS:
                 return relations
-            if abs(lcx - rcx) >= 40 or abs(lcy - rcy) >= 40:
-                for relation in (
-                    "left_of" if lcx < rcx else "right_of",
-                    "above" if lcy < rcy else "below",
-                ):
-                    if len(relations) >= MAX_SPATIAL_RELATIONS:
-                        return relations
-                    relations.append({**pair, "relation": relation, "confidence": 0.99})
+            # Separation on one axis gives no directional evidence on the other.
+            if abs(lcx - rcx) >= 40:
+                relations.append({**pair, "relation": "left_of" if lcx < rcx else "right_of", "confidence": 0.99})
+            if abs(lcy - rcy) >= 40 and len(relations) < MAX_SPATIAL_RELATIONS:
+                relations.append({**pair, "relation": "above" if lcy < rcy else "below", "confidence": 0.99})
             if len(relations) >= MAX_SPATIAL_RELATIONS:
                 return relations
     return relations
@@ -461,7 +461,9 @@ def _reference_candidates(
     merely produce candidates.  The candidates do not alter object state or
     semantic events until a separately evaluated resolver earns that right.
     """
-    object_ids = {obj.get("object_id") for obj in objects if obj.get("object_id")}
+    created_at = {obj["object_id"]: int(obj.get("timestamp_ms", 0) or 0)
+                  for obj in objects if obj.get("object_id")}
+    object_ids = created_at.keys()
     review_items = review_items or []
     candidates = []
     for index, caption in enumerate(captions, start=1):
@@ -470,7 +472,9 @@ def _reference_candidates(
             continue
         start = int(caption.get("start_ms", 0) or 0)
         end = int(caption.get("end_ms", start) or start)
-        midpoint = (start + end) // 2
+        # ASR may return one long caption. Use the interval, not a single
+        # fabricated instant halfway through it, for actions and dwell overlap.
+        end = max(start, end)
         support: dict[str, set[str]] = {}
         # Keep each dwell as separate evidence.  A single utterance may contain
         # more than one deictic reference ("这里和这里"), and collapsing two
@@ -481,18 +485,21 @@ def _reference_candidates(
         for gesture in gestures:
             hit_id = gesture.get("hit_object_id")
             gesture_time = int(gesture.get("end_ms", gesture.get("start_ms", 0)) or 0)
-            if hit_id in object_ids and abs(gesture_time - midpoint) <= 4_000:
+            gesture_start = gesture.get("start_ms")
+            gesture_start = gesture_time if gesture_start is None else int(gesture_start)
+            if (hit_id in object_ids and created_at[hit_id] <= gesture_start <= gesture_time
+                    and gesture_time >= start - 4_000 and gesture_start <= end + 4_000):
                 support.setdefault(hit_id, set()).add("pointer_hit")
                 pointer_evidence.setdefault(hit_id, []).append({
                     "gesture_id": gesture.get("gesture_id", ""),
-                    "start_ms": int(gesture.get("start_ms", gesture_time) or gesture_time),
+                    "start_ms": gesture_start,
                     "end_ms": gesture_time,
                     "dwell_ms": int(gesture.get("dwell_ms", 0) or 0),
                 })
         for event in events:
             object_id = event.get("object_id")
             event_time = int(event.get("timestamp_ms", 0) or 0)
-            if object_id in object_ids and abs(event_time - midpoint) <= 4_000:
+            if object_id in object_ids and start - 4_000 <= event_time <= end + 4_000:
                 support.setdefault(object_id, set()).add("nearby_canvas_action")
         # A mark that overlaps an imported material is already preserved as a
         # review item by the browser compiler. When its timestamped speech link
@@ -505,10 +512,10 @@ def _reference_candidates(
             caption_ids = item.get("evidence_caption_ids") or []
             if artifact_id in object_ids and caption.get("caption_id") in caption_ids:
                 support.setdefault(artifact_id, set()).add("material_relative_mark")
-        for obj in objects:
-            object_id = obj.get("object_id")
-            timestamp = int(obj.get("timestamp_ms", 0) or 0)
-            if object_id in object_ids and abs(timestamp - midpoint) <= 2_000:
+        for object_id, timestamp in created_at.items():
+            # Zero also denotes material that was already on the board.
+            # A real create at t=0 remains available in the event timeline.
+            if timestamp > 0 and start - 2_000 <= timestamp <= end + 2_000:
                 support.setdefault(object_id, set()).add("recent_object_creation")
 
         ranked = sorted(
@@ -522,7 +529,12 @@ def _reference_candidates(
                 }
                 for object_id, reasons in support.items()
             ),
-            key=lambda item: (-item["support_count"], item["object_id"]),
+            # Keep a direct hit or anchored mark ahead of mere time proximity
+            # when the five-object budget forces a choice.
+            key=lambda item: (
+                not ("pointer_hit" in item["support"] or "material_relative_mark" in item["support"]),
+                -item["support_count"], item["object_id"],
+            ),
         )[:5]
         candidates.append(
             {

@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { convertPptxForReview, DEFAULT_MAX_PPTX_BYTES } from './pptx-review-converter'
-import type { PptxReviewConversion } from './pptx-review-converter'
+import { convertPptxForReview, DEFAULT_MAX_PPTX_BYTES } from './pptx-review-converter.ts'
+import type { PptxReviewConversion } from './pptx-review-converter.ts'
 
 const PPTX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
 

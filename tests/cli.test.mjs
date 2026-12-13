@@ -254,6 +254,8 @@ test('setup prepares and reuses only an isolated core runtime', (t) => {
   const fakeBin = join(source, 'test-bin')
   const installReceipt = join(source, 'npm-invocation.json')
   mkdirSync(fakeBin)
+  // The temporary directory can itself be under a type:module project.
+  writeFileSync(join(fakeBin, 'package.json'), '{"type":"commonjs"}')
   // Exercise the real CLI/bootstrap without a network install into the checkout
   // being tested. The separate clean-install/browser gates verify real packages.
   const fakeNpm = join(fakeBin, 'npm')

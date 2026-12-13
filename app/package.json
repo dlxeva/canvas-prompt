@@ -5,6 +5,7 @@
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "scripts": {
+    "postinstall": "node patch-excalidraw-lifecycle.mjs",
     "dev": "vite --host 127.0.0.1 --port 43223",
     "build": "tsc -b && vite build",
     "test": "vitest run"
@@ -29,7 +30,8 @@
   },
   "overrides": {
     "lodash-es": "4.18.1",
-    "dompurify": "3.4.17",
+    "cross-spawn@^7": "7.1.2",
+    "dompurify": "3.5.1",
     "fast-uri": "3.1.9",
     "mermaid": "11.16.1",
     "nanoid@^3": "3.3.20",

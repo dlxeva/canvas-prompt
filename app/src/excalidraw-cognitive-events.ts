@@ -63,7 +63,6 @@ export interface PointerTrack {
 }
 
 type TraceGeneration = { created: TraceEvent; latest: TraceEvent }
-type TraceEnvelope = { generations: TraceGeneration[]; current?: TraceGeneration; deletions: TraceEvent[]; alive: boolean }
 type TransformEnvelope = { first: TraceEvent; latest: TraceEvent; sampleCount: number; generationStartedAt?: number }
 
 /**
@@ -205,7 +204,7 @@ function coalesceTransformSessions(trace: readonly TraceEvent[]): CognitiveEvent
     })
   }
 
-  completed.push(...open.values())
+  for (const session of open.values()) completed.push(session)
   const events = completed
     // A freehand element grows as the pen moves. Those updates are renderer
     // geometry, not an intentional resize. Later selection-based transforms
@@ -260,58 +259,49 @@ function observationKind(elementType: string): { type: CognitiveEventType; seman
  * rather than every intermediate pointer update.
  */
 export function compactTraceToCognitiveEvents(trace: readonly TraceEvent[]): CognitiveEvent[] {
-  const objects = new Map<string, TraceEnvelope>()
+  // Keep each generation at its original position: timestamps can tie.
+  const active = new Map<string, TraceGeneration>()
+  const history: TraceGeneration[] = []
   for (const event of trace) {
-    const elementId = event.element.id
-    const entry = objects.get(elementId) ?? { generations: [], deletions: [], alive: false }
+    const id = event.element.id
+    const current = active.get(id)
     if (event.kind === 'delete') {
-      entry.deletions.push(event)
-      entry.alive = false
-      objects.set(elementId, entry)
-      continue
-    }
-    if (event.kind === 'create' || !entry.current || !entry.alive) {
+      active.delete(id)
+      history.push({ created: event, latest: event })
+    } else if (event.kind === 'create' || !current) {
       const generation = { created: event, latest: event }
-      entry.generations.push(generation)
-      entry.current = generation
+      active.set(id, generation)
+      history.push(generation)
     } else {
-      entry.current.latest = event
+      current.latest = event
     }
-    entry.alive = true
-    objects.set(elementId, entry)
   }
 
-  // Keep one direct observation per drag/resize session, never one per render
-  // frame. This protects both archive size and downstream attention.
-  const result: CognitiveEvent[] = coalesceTransformSessions(trace)
-  for (const entry of objects.values()) {
-    for (const generation of entry.generations) {
-      const { type, semanticType } = observationKind(generation.latest.element.type)
-      // Geometry comes from the latest update in this lifecycle generation,
-      // while timestamp identity belongs to its create/restore event. Keeping
-      // closed generations preserves the observable history; the Prompt Package
-      // lifecycle reducer decides which generation remains live at round end.
-      result.push(toCognitiveEvent(generation.latest, generation.created.at_ms, type, semanticType))
-    }
-    // Preserve every delete/restore cycle. Excalidraw lifecycle updates do not
-    // reveal whether the user used Delete, an eraser, or undo, so method remains
-    // unknown downstream.
-    for (const deletion of entry.deletions) {
-      result.push(toCognitiveEvent(deletion, deletion.at_ms, 'deletion'))
-    }
+  const result = history.map(({ created, latest }) => {
+    if (created.kind === 'delete') return toCognitiveEvent(created, created.at_ms, 'deletion')
+    const { type, semanticType } = observationKind(latest.element.type)
+    return toCognitiveEvent(latest, created.at_ms, type, semanticType)
+  })
+  for (const transform of coalesceTransformSessions(trace)) result.push(transform)
+  const seen = new Set<string>()
+  for (const [index, event] of result.entries()) {
+    if (seen.has(event.id)) event.id += `_seq_${index}`
+    seen.add(event.id)
   }
-  return result.sort((a, b) => a.timestamp - b.timestamp || a.id.localeCompare(b.id))
+  return result.sort((a, b) => a.timestamp - b.timestamp)
 }
 
 export function buildPointerTrack(samples: PointerSample[], device = 'mouse'): PointerTrack {
   const gestures: GestureEvent[] = []
   let start = -1
-  for (let index = 0; index < samples.length; index += 1) {
+  for (let index = 0; index <= samples.length; index += 1) {
     const sample = samples[index]
-    const still = (sample.speed ?? 0) < 0.1
-    if (still && start < 0) start = index
-    if ((!still || index === samples.length - 1) && start >= 0) {
-      const end = still && index === samples.length - 1 ? index : index - 1
+    const still = sample && (sample.speed ?? 0) < 0.1
+    // On re-entry speed resets. Never merge long gaps or a slow drift
+    // across the board into one dwell at an unobserved midpoint.
+    if (start >= 0 && (!still || sample.t - samples[index - 1].t > 1000 ||
+        Math.hypot(sample.x - samples[start].x, sample.y - samples[start].y) > 12)) {
+      const end = index - 1
       const first = samples[start]
       const last = samples[end]
       if (last.t - first.t >= 600) {
@@ -327,6 +317,7 @@ export function buildPointerTrack(samples: PointerSample[], device = 'mouse'): P
       }
       start = -1
     }
+    if (still && start < 0) start = index
   }
   return {
     samples,
