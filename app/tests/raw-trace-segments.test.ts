@@ -2,6 +2,14 @@ import { describe, expect, it } from 'vitest'
 import { splitRawTraceSegments } from '../src/raw-trace-segments'
 
 describe('raw trace checkpoint segments', () => {
+  it('measures each event once and splits at the exact UTF-8 byte boundary', () => {
+    let calls = 0
+    const event = { toJSON() { calls++; return '中' } }
+    const segments = splitRawTraceSegments([event, event, event], 13)
+    expect(segments.map((s) => s.length)).toEqual([2, 1])
+    expect(calls).toBe(3)
+  })
+
   it('keeps events whole while bounding normal segments', () => {
     const events = Array.from({ length: 12 }, (_, index) => ({ index, payload: 'x'.repeat(90) }))
     const segments = splitRawTraceSegments(events, 300)
